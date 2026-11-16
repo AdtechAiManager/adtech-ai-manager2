@@ -1,0 +1,27 @@
+{
+  "summary": "Full backend smoke pass for eBay CSV Sync (MOCK). All 14 requested features verified via public REACT_APP_BACKEND_URL ingress. Health, sample CSV, source CRUD, preview, mapping, import (IT decimal comma parsing + mock image fallback), bulk + single publish (EB- prefix), OUT_OF_STOCK handling, listings, stock sync, sync logs (desc), dashboard stats, cron bearer auth (401 cases + 200 fast ack ~80ms), and cron idempotency via X-Webhook-Id all working.",
+  "tested_scope": ["backend", "integration"],
+  "passed": [
+    "GET /api/ returns mode=MOCK",
+    "GET /api/sample-csv returns 12 IT rows with ';' delimiter (13 lines inc header)",
+    "POST/GET/DELETE /api/csv-sources CRUD; delete cascades products",
+    "GET /api/csv-sources/{id}/preview -> headers, rows, total_rows=12",
+    "POST /api/csv-sources/{id}/mapping saves mapping and persists in list",
+    "POST /api/csv-sources/{id}/fetch imports 12 rows; SKU-001 price=9.9 (IT '9,90'->float), quantity=120",
+    "Mock image fallback applied when CSV image cell empty (SKU-002)",
+    "POST /api/products/bulk-publish with 3 ids -> 3 EB- listings, products.published flipped",
+    "POST /api/products/{id}/publish for SKU-005 (qty=0) -> listing.status=OUT_OF_STOCK",
+    "GET /api/listings returns published listings",
+    "POST /api/sync/stock re-imports all sources; stock_sync success log written",
+    "GET /api/sync/logs sorted desc by created_at",
+    "GET /api/dashboard/stats returns all required keys incl. mode=MOCK, last_sync_at",
+    "POST /api/cron/sync-stock: 401 no-auth, 401 wrong token, 200 correct Bearer in ~80ms (fast ack)",
+    "Cron idempotency: second POST with same X-Webhook-Id returns duplicate=true"
+  ],
+  "failed": [],
+  "action_items": [],
+  "success_rate": {"backend": "100%", "frontend": "not tested (per request)"},
+  "retest_needed": false,
+  "full_testing_deferred": true,
+  "notes": "Dashboard showed 2 sources (one pre-existing before test); only TEST_ prefixed resources were created/removed per test_data_rules. No seed/reset scripts were run."
+}
