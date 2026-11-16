@@ -1,0 +1,34 @@
+{
+  "summary": "Iteration 4: tested 'Prima Pubblicazione' (eBay readiness checklist) and 'Avvisi Esauriti' (out-of-stock email alerts), plus regression. Backend: new suite test_readiness_alerts.py passed 12/12; regression suites (test_auth_aspects + test_upload_pricing_ebay) passed 52/52 with -n 0. Frontend: /ebay readiness checklist (6 steps with data-done, progress shows '2 di 6 passaggi completati', Ricontrolla button, aspects issue link goes to /sources/{id}/mapping), alerts card (recipient text, toggle off/on with toasts and the setting saved in the backend), /logs 'Avviso email' label, and smoke checks of dashboard/sources/catalog/listings/mapping all work. Exactly ONE real test email was sent (POST /api/alerts/test returned 200 {ok, recipient}); the second call returned 429. Alerts were disabled during OOS and regression runs and re-enabled at the end (enabled=true confirmed). All TEST_ sources were deleted; only 'Demo Fornitore' remains, unmodified.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "out-of-stock email", "issue": "APP_PUBLIC_URL is not set in backend/.env, so _layout() leaves out the 'Apri le inserzioni' button in alert emails (app_url is empty). Add APP_PUBLIC_URL=<public https url> if the link is wanted."},
+      {"endpoint": "POST /api/alerts/test", "issue": "The 60s cooldown is read-then-send with no lock, so two concurrent requests can both send an email. Low risk (single admin)."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "/ebay ReadinessChecklist", "issues": ["load() has try/finally but no catch: if /ebay/readiness fails (e.g. eBay taxonomy timeout), the card silently disappears (data stays null) and there is an unhandled promise rejection. Show an error state or toast."]}
+    ]
+  },
+  "test_report_links": ["/app/backend/tests/test_readiness_alerts.py", "/app/test_reports/pytest/iter4_readiness_alerts.xml", "/app/test_reports/pytest/iter4_regression.xml"],
+  "action_items": [
+    "Optional: set APP_PUBLIC_URL in backend/.env so alert emails include the 'Apri le inserzioni' link",
+    "Optional: add a catch/error state to ReadinessChecklist.load()"
+  ],
+  "critical_code_review_comments": [
+    "server.py is 955 lines (>700). Consider splitting the alerts, eBay and sync routes into modules.",
+    "POST /api/sync/stock and cron re-import ALL sources, including real ones. Correct, but tests that call it can trigger real OOS emails when alerts are enabled. Keep alerts disabled during automated runs.",
+    "ebay_readiness calls required_aspects per source (cached for 6h per category). First load with many uncached categories can be slow.",
+    "ebay.publish pre-check calls required_aspects(category_id) even when category_id is empty. It is guarded only because the live-mode settings check requires category_id; a product-level category override that is non-numeric falls back correctly."
+  ],
+  "updated_files": ["/app/backend/tests/test_readiness_alerts.py"],
+  "success_rate": {"backend": "100% (64/64 incl. regression)", "frontend": "100%"},
+  "seed_data_creation": "None kept. TEST_Readiness, TEST_OOS and TEST_UI_Readiness sources were created and deleted by id. One sync_logs 'alert' test entry exists from the single real test email.",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Run suites serially with -n 0. test_readiness_alerts.py calls POST /api/alerts/test once, which sends a REAL email to the owner. Skip or deselect TestAlertEmail unless email sending must be re-verified. Disable alerts (POST /api/alerts/settings {enabled:false}) before running the regression suites, which call /api/sync/stock, then re-enable. eBay seller not connected (mock mode). Never click 'Collega account eBay' or alerts-test-btn. The listings ERROR badge was not checked: no ERROR listings exist (only produced by live publish failures)."
+}
