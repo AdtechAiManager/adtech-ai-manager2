@@ -89,9 +89,12 @@ export default function EbaySettings() {
   useEffect(() => {
     load();
     const s = params.get("status");
-    if (s === "connected") toast.success("Account eBay collegato");
-    if (s === "denied") toast.error("Autorizzazione eBay annullata");
-    if (s === "error") toast.error("Collegamento eBay fallito: controlla i Log sync");
+    const msgs = {
+      connected: () => toast.success("Account eBay collegato"),
+      denied: () => toast.error("Autorizzazione eBay annullata"),
+      error: () => toast.error("Collegamento eBay fallito: controlla i Log sync"),
+    };
+    if (msgs[s]) setTimeout(msgs[s], 300);
     if (s) setParams({}, { replace: true });
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 

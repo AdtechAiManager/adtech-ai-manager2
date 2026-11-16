@@ -201,7 +201,7 @@ def decode_upload(raw: bytes) -> str:
 
 
 def apply_pricing(cost: float, markup_pct: float, rounding: str) -> float:
-    price = cost * (1 + markup_pct / 100)
+    price = round(cost * (1 + markup_pct / 100), 6)
     if price <= 0:
         return 0.0
     if rounding == ".90":
@@ -362,6 +362,8 @@ async def set_pricing(source_id: str, rule: PricingRule):
 
 @api_router.get("/pricing/preview")
 async def pricing_preview(cost: float, markup_pct: float = 0.0, rounding: str = ".90"):
+    if rounding not in ROUNDING_MODES:
+        raise HTTPException(400, "Arrotondamento non valido")
     return {"price": apply_pricing(cost, markup_pct, rounding)}
 
 

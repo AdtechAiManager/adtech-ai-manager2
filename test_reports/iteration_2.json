@@ -1,0 +1,42 @@
+{
+  "summary": "Iteration 2 tested CSV file upload sources, pricing rules (markup + rounding), stock sync, mock bulk publish, eBay status/connect/callback/settings, plus the UI for /sources, the pricing dialog, /catalog, /ebay and /listings. Backend: all 23 pytest tests passed. Frontend: every requested flow worked. Found 1 real pricing bug (floating-point error in apply_pricing) and 1 minor UI bug (the toast on /ebay?status=... never shows).",
+  "backend_issues": {
+    "critical": [
+      {"endpoint": "apply_pricing (server.py:203) -> /api/csv-sources/{id}/pricing, /api/pricing/preview, import", "issue": "Floating-point error pushes prices one euro too high when cost*(1+m/100) lands exactly on .90/.99. Examples: cost 3.00 +30% '.90' gives 4.90 (expected 3.90). cost 13.00 +30% gives 17.90 (expected 16.90). cost 18.00 +5% gives 19.90 (expected 18.90). cost 10.90 +10% '.99' gives 12.99 (expected 11.99). Out of about 26k cost/markup/rounding combinations checked, 30 were wrong. The cases in the review request pass by luck.", "priority": "HIGH"}
+    ],
+    "minor": [
+      {"endpoint": "GET /api/pricing/preview", "issue": "No check on the rounding value: rounding=bogus returns 200 with no rounding, while POST /pricing returns 400 for the same value"},
+      {"endpoint": "DELETE /api/csv-sources/{id}", "issue": "Returns {ok:true} for an id that does not exist; should be 404"},
+      {"endpoint": "POST /api/csv-sources/upload", "issue": "Reads the whole file into memory before the 20MB check; there is also no index on csv_files.source_id"}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "EbaySettings ?status= toast", "issue": "Opening /ebay?status=denied clears the query param, but the error toast 'Autorizzazione eBay annullata' never appears. The toast is probably fired before the sonner Toaster has mounted, so after the OAuth redirect the user gets no feedback for connected, denied or error.", "selector": "[data-sonner-toast]", "priority": "MEDIUM"}
+    ],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Catalog", "issues": ["There is no source/supplier column, so the same SKU from two suppliers shows as identical rows", "Prices use a dot decimal (€ 12.90) in an Italian UI; the rounding labels use a comma (12,90)"]},
+      {"screen": "Sources", "issues": ["Upload-type cards have no 'Importa' button; re-import only happens through File re-upload or Mapping 'Salva e importa'. This works but is less obvious after the first upload"]}
+    ]
+  },
+  "test_report_links": ["/app/backend/tests/test_upload_pricing_ebay.py", "/app/test_reports/pytest/pytest_iter2.xml"],
+  "action_items": [
+    "Fix float error in apply_pricing: compute with Decimal, or do price = round(cost * (1 + markup_pct/100), 6) before the floor/ceil comparisons",
+    "Validate rounding in GET /api/pricing/preview (400 if not in ROUNDING_MODES)",
+    "Make the /ebay?status=... toast show up reliably (e.g. setTimeout(() => toast..., 0), or make sure <Toaster/> mounts before the routes)",
+    "Optional: return 404 from DELETE for unknown source; show supplier name in Catalog rows"
+  ],
+  "critical_code_review_comments": [
+    "apply_pricing has float precision bugs in the boundary comparisons (price <= base + 0.90) and in math.ceil",
+    "POST /api/sync/stock re-imports all sources, including the user's Demo Fornitore. This is by design and its data stays the same, but it is a side effect",
+    "server.py is 781 lines; consider splitting the routes into modules (sources, pricing, ebay, sync)"
+  ],
+  "updated_files": ["/app/backend/tests/test_upload_pricing_ebay.py"],
+  "success_rate": {"backend": "100% (23/23 tests); 1 pricing float bug found by extra checks", "frontend": "95% (all requested flows work; the OAuth-redirect toast does not show)"},
+  "seed_data_creation": "TEST_Upload, TEST_Url, TEST_Del and TEST_UI_Upload sources were created and deleted by id. eBay settings were changed, then restored to their original empty values. Demo Fornitore was not changed (markup 0, .90); it was re-imported by /api/sync/stock from the same CSV, and its listings' price/stock were refreshed from its products with the same values.",
+  "retest_needed": true,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Run pytest with -n 0 on tests/test_upload_pricing_ebay.py (tests share module state). The upload source needs its mapping set before fetch (the UI uses map-auto). To check the pricing fix, use the preview cases cost=3 markup_pct=30 rounding=.90 (expect 3.9) and cost=18 markup_pct=5 rounding=.90 (expect 18.9).",
+  "rca of the issue": "Pricing: 3.00*1.3 = 3.9000000000000004 in IEEE754, so the check price <= floor+0.90 fails and the code jumps to the next euro (4.90). Mitigation: round the intermediate value to about 6 decimals or use Decimal."
+}

@@ -1,38 +1,39 @@
 # PRD — Integrazione eBay CSV Sync
 
-## Problem Statement (originale IT)
+## Original problem statement
 "Costruiscimi un integrazione per marketplace e bay, dove posso prendere file csv da fornitore, leggere i dati e condividere inserzioni su e bay e leggere lo stock in tempo reale dal csv stesso"
 
-## User Choices
-- eBay: modalità MOCK (nessuna chiamata API reale)
-- Fonte CSV: URL remoto
-- Sincronizzazione stock: ogni ora (cron Emergent)
-- Mapping colonne CSV ↔ campi eBay: flessibile (dropdown per ogni campo)
-- Workflow: l'utente seleziona prodotti dal catalogo, il sistema pubblica e mantiene lo stock sincronizzato
+Follow-up (iter 2): "Upload Manuale: upload diretto di file CSV dal browser; eBay Reale: collega eBay vero con OAuth e API per pubblicare inserzioni live; Regole Prezzo: markup percentuale e arrotondamento automatico al prezzo CSV prima della pubblicazione"
 
-## Architettura
-- **Backend** FastAPI + MongoDB (motor)
-  - CSV sources, Products, Listings (mock), SyncLogs
-  - Cron webhook `/api/cron/sync-stock` protetto da `WEBHOOK_CRON_SECRET` (Bearer)
-  - Endpoint `/api/sample-csv` fornisce un CSV demo IT (12 prodotti alimentari)
-- **Frontend** React + Tailwind + shadcn/ui, Work Sans / IBM Plex Sans
-  - Pagine: Dashboard, Fonti CSV, Mapping, Catalogo, Inserzioni eBay, Log sync
-- **Cron**: `.emergent/crons.yml` → `0 * * * *` (ogni ora)
+## User choices
+- Iter 1: eBay MOCK, CSV da URL remoto, sync ogni ora, mapping flessibile, l'utente sceglie i prodotti e il sistema pubblica + verifica stock
+- Iter 2: eBay **Production** (EBAY_IT), OAuth consent in-app, regole prezzo **per fonte CSV**, arrotondamento predefinito **,90**
 
-## Implementato (16/11/2026)
-- CRUD fonti CSV + fetch remoto con auto-detect separatore (; o ,)
-- Mapping flessibile con auto-rilevamento colonne (SKU, title, price, qty, desc, image, cat)
-- Preview CSV live con headers + righe campione
-- Importazione prodotti con normalizzazione prezzi IT (virgola decimale, €)
-- Catalogo con filtro ricerca + selezione bulk + pubblicazione mock (EB-XXXXX item IDs)
-- Inserzioni con stati ACTIVE / OUT_OF_STOCK / ENDED
-- Sync stock automatico: aggiorna stock/prezzo delle inserzioni già pubblicate quando il CSV cambia
-- Cron orario con idempotenza via `X-Webhook-Id`/`run_id`
-- Log centralizzato per fetch/publish/stock_sync/cron
+## Architecture
+- Backend FastAPI + MongoDB: `server.py` (sources, products, listings, logs, pricing, cron, eBay routes), `ebay.py` (OAuth + Sell Inventory/Account API client, token cifrati con Fernet, chiave salvata in `app_config`)
+- Collections: csv_sources, csv_files (testo dei CSV caricati), products (cost_price + price), listings (mode mock|live, offer_id), sync_logs, ebay_tokens, ebay_states, app_config (ebay_settings, chiave di cifratura)
+- Frontend React + shadcn: Dashboard, Fonti CSV (URL/upload, prezzo), Mapping, Catalogo, Inserzioni, Log sync, Collegamento eBay
+- Cron `.emergent/crons.yml` ogni ora → `/api/cron/sync-stock` (Bearer WEBHOOK_CRON_SECRET)
+- Modalità: LIVE solo se EBAY_CLIENT_ID/EBAY_CLIENT_SECRET/EBAY_RUNAME sono presenti E l'account è collegato; altrimenti MOCK
 
-## Backlog (post-MVP)
-- P1: upload CSV manuale (oltre a URL)
-- P1: integrazione eBay reale (OAuth + Trading/Sell API)
-- P2: gestione varianti (taglia/colore)
-- P2: regole di pricing (markup %, arrotondamento)
-- P2: export/report CSV delle vendite
+## User personas
+- Rivenditore eBay.it che rivende cataloghi di più fornitori e vuole stock/prezzi sempre allineati senza lavoro manuale
+
+## Core requirements
+- Import CSV (URL o file) con mapping colonne flessibile
+- Selezione manuale prodotti → pubblicazione su eBay
+- Stock e prezzo aggiornati automaticamente ogni ora dal CSV
+- Prezzo di vendita = costo CSV + markup per fornitore, arrotondato
+
+## Implemented
+- 2026-11-16 (iter 1): fonti URL, mapping auto-rilevato, import con decimali IT, catalogo + pubblicazione bulk MOCK, inserzioni, log, dashboard, cron orario idempotente
+- 2026-11-16 (iter 2): upload CSV dal browser (max 20MB, utf-8/cp1252) + ricaricamento nuova versione; regole prezzo per fonte (markup %, ,90/,99/intero/nessuno) con anteprima live e ricalcolo immediato; integrazione eBay Production: OAuth consent, refresh token automatico, caricamento policy/magazzini da eBay, pubblicazione via Inventory API (inventory_item → offer → publish), aggiornamento stock/prezzo via bulk_update_price_quantity, ritiro offerta; badge MOCK/LIVE
+
+## Prioritized backlog
+- P0: inserire credenziali eBay Production + configurare RuName → collegare account → test reale con un prodotto a basso valore
+- P1: login/accesso protetto all'app (oggi chiunque abbia l'URL può pubblicare)
+- P1: aspetti/attributi obbligatori per categoria eBay (item specifics)
+- P2: varianti, export vendite, avvisi esauriti via email
+
+## Next tasks
+- Credenziali Production inserite e verificate (client credentials 200, RuName accettato → redirect a signin.ebay.it). Manca: consenso dell'utente + impostazioni policy/magazzino/categoria + prima pubblicazione reale di prova
