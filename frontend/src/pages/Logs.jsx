@@ -8,6 +8,7 @@ const KIND_LABEL = {
   publish: "Pubblicazione",
   stock_sync: "Sync stock",
   cron: "Cron",
+  alert: "Avviso email",
 };
 
 export default function Logs() {

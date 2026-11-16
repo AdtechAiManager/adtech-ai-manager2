@@ -7,6 +7,8 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from "@/components/ui/select";
 import { Plug, Unplug, CheckCircle2, AlertTriangle, RefreshCw, Save, Copy } from "lucide-react";
 import { toast } from "sonner";
+import { ReadinessChecklist } from "@/components/ReadinessChecklist";
+import { AlertsCard } from "@/components/AlertsCard";
 
 const FIELDS = [
   { key: "merchant_location_key", label: "Magazzino (location)", list: "locations" },
@@ -78,6 +80,7 @@ export default function EbaySettings() {
   const [settings, setSettings] = useState(null);
   const [policies, setPolicies] = useState({});
   const [loadingPol, setLoadingPol] = useState(false);
+  const [refreshKey, setRefreshKey] = useState(0);
   const callbackUrl = `${API}/ebay/callback`;
 
   const load = async () => {
@@ -129,6 +132,7 @@ export default function EbaySettings() {
   const save = async () => {
     await api.post("/ebay/settings", settings);
     toast.success("Impostazioni eBay salvate");
+    setRefreshKey((k) => k + 1);
   };
 
   const copy = () => { navigator.clipboard.writeText(callbackUrl); toast.success("URL copiato"); };
@@ -141,6 +145,8 @@ export default function EbaySettings() {
       </div>
 
       <StatusBanner status={status} />
+
+      <ReadinessChecklist refreshKey={refreshKey} />
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div className="bg-white border border-[#E5E7EB] rounded-xl p-6 space-y-4">
@@ -196,6 +202,8 @@ export default function EbaySettings() {
           </div>
         )}
       </div>
+
+      <AlertsCard />
     </div>
   );
 }

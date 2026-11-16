@@ -151,8 +151,21 @@ async def api(db, method: str, url: str, json: Optional[dict] = None) -> dict:
             token = await _access_token(db, force_refresh=True)
             r = await c.request(method, url, json=json, headers={**headers, "Authorization": f"Bearer {token}"})
     if r.status_code >= 400:
-        raise EbayError(f"eBay {r.status_code}: {r.text[:500]}")
+        raise EbayError(_readable_error(r))
     return r.json() if r.content else {}
+
+
+def _readable_error(r: httpx.Response) -> str:
+    try:
+        errs = r.json().get("errors") or []
+    except ValueError:
+        errs = []
+    msgs = []
+    for e in errs[:5]:
+        msg = e.get("longMessage") or e.get("message") or ""
+        params = ", ".join(p.get("value", "") for p in e.get("parameters", [])[:3] if p.get("value"))
+        msgs.append(f"[{e.get('errorId', '?')}] {msg}" + (f" ({params})" if params else ""))
+    return f"eBay {r.status_code}: " + (" | ".join(msgs) if msgs else r.text[:400])
 
 
 async def list_policies(db) -> dict:
@@ -182,8 +195,11 @@ def _inventory_item(product: dict, condition: str) -> dict:
 async def publish(db, product: dict, settings: dict, existing_offer_id: Optional[str] = None) -> dict:
     """Create/replace inventory item, create offer (if new), publish. Returns offer_id + listing_id."""
     sku = product["sku"]
+    category_id = resolve_category(product, settings)
+    missing = [n for n in await required_aspects(category_id) if not product.get("aspects", {}).get(n)]
+    if missing:
+        raise EbayError(f"Mancano caratteristiche obbligatorie per la categoria {category_id}: {', '.join(missing)}. Compilale in Fonti CSV → Mapping e reimporta.")
     await api(db, "PUT", f"{INVENTORY_API}/inventory_item/{sku}", _inventory_item(product, settings.get("condition") or "NEW"))
-    category_id = product.get("category") if str(product.get("category", "")).isdigit() else (product.get("ebay_category_id") or settings["category_id"])
     offer = {
         "sku": sku,
         "marketplaceId": MARKETPLACE,
@@ -252,8 +268,26 @@ async def _taxonomy(path: str) -> dict:
     async with httpx.AsyncClient(timeout=20) as c:
         r = await c.get(f"{TAXONOMY_API}{path}", headers={"Authorization": f"Bearer {token}", "Accept-Language": "it-IT"})
     if r.status_code >= 400:
-        raise EbayError(f"eBay {r.status_code}: {r.text[:300]}")
+        raise EbayError(_readable_error(r))
     return r.json()
+
+
+_aspects_cache: dict = {}
+
+
+async def required_aspects(category_id: str) -> list[str]:
+    hit = _aspects_cache.get(category_id)
+    if hit and hit[0] > time.time():
+        return hit[1]
+    names = [a["name"] for a in await category_aspects(category_id) if a["required"]]
+    _aspects_cache[category_id] = (time.time() + 6 * 3600, names)
+    return names
+
+
+def resolve_category(product: dict, settings: dict) -> str:
+    if str(product.get("category", "")).isdigit():
+        return product["category"]
+    return product.get("ebay_category_id") or settings.get("category_id", "")
 
 
 async def _tree_id() -> str:

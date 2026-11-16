@@ -24,8 +24,10 @@ ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
 
 import ebay  # noqa: E402  (reads env after load_dotenv)
+import notifier  # noqa: E402
 from auth import build_auth  # noqa: E402
 
+APP_URL = os.environ.get("APP_PUBLIC_URL", "")
 # -- Config --
 mongo_url = os.environ["MONGO_URL"]
 client = AsyncIOMotorClient(mongo_url)
@@ -439,10 +441,13 @@ async def _import_source(source_id: str) -> dict:
     headers, rows = parse_csv(text)
 
     imported, updated = 0, 0
+    went_oos: List[dict] = []
     for idx, row in enumerate(rows):
         mapped = apply_mapping(row, src, idx)
         existing = await db.products.find_one({"source_id": src.id, "sku": mapped["sku"]}, {"_id": 0})
         if existing:
+            if existing.get("published") and existing.get("quantity", 0) > 0 and mapped["quantity"] == 0:
+                went_oos.append({"sku": mapped["sku"], "title": mapped["title"], "source": src.name})
             await db.products.update_one(
                 {"id": existing["id"]},
                 {"$set": {**mapped, "updated_at": now_iso()}},
@@ -457,20 +462,70 @@ async def _import_source(source_id: str) -> dict:
         {"id": src.id},
         {"$set": {"headers": headers, "last_fetched_at": now_iso(), "row_count": len(rows)}},
     )
-    summary = {"imported": imported, "updated": updated, "rows": len(rows)}
+    summary = {"imported": imported, "updated": updated, "rows": len(rows), "went_out_of_stock": len(went_oos)}
     await log_event("fetch", "success", f"Importato CSV: {src.name}", {"source_id": src.id, **summary})
-    return summary
+    return {**summary, "_oos": went_oos}
+
+
+async def get_alert_settings() -> dict:
+    doc = await db.app_config.find_one({"key": "alerts"}, {"_id": 0})
+    return {"enabled": True, **((doc or {}).get("value") or {})}
+
+
+async def _notify_out_of_stock(items: List[dict]) -> None:
+    if not items or not (await get_alert_settings())["enabled"]:
+        return
+    to = os.environ["ADMIN_EMAIL"].strip().lower()
+    try:
+        await notifier.send_out_of_stock_alert(to, items, APP_URL)
+        await log_event("alert", "success", f"Email esauriti inviata a {to}: {len(items)} prodotti", {"skus": [i["sku"] for i in items[:50]]})
+    except Exception as exc:
+        await log_event("alert", "error", f"Email esauriti non inviata: {exc}")
+
+
+@api_router.get("/alerts/settings")
+async def alerts_settings():
+    return {**(await get_alert_settings()), "recipient": os.environ["ADMIN_EMAIL"].strip().lower()}
+
+
+class AlertSettingsIn(BaseModel):
+    enabled: bool
+
+
+@api_router.post("/alerts/settings")
+async def save_alerts_settings(body: AlertSettingsIn):
+    await db.app_config.update_one({"key": "alerts"}, {"$set": {"key": "alerts", "value": body.model_dump()}}, upsert=True)
+    return await alerts_settings()
+
+
+@api_router.post("/alerts/test")
+async def alerts_test():
+    last = await db.sync_logs.find_one({"kind": "alert", "details.test": True}, {"_id": 0}, sort=[("created_at", -1)])
+    if last and (datetime.now(timezone.utc) - datetime.fromisoformat(last["created_at"])).total_seconds() < 60:
+        raise HTTPException(429, "Attendi un minuto prima di inviare un'altra email di prova")
+    to = os.environ["ADMIN_EMAIL"].strip().lower()
+    try:
+        await notifier.send_test_alert(to, APP_URL)
+    except Exception as exc:
+        await log_event("alert", "error", f"Email di prova non inviata: {exc}", {"test": True})
+        raise HTTPException(502, str(exc)) from exc
+    await log_event("alert", "success", f"Email di prova inviata a {to}", {"test": True})
+    return {"ok": True, "recipient": to}
 
 
 @api_router.post("/csv-sources/{source_id}/fetch")
 async def fetch_source(source_id: str):
     try:
-        return await _import_source(source_id)
+        res = await _import_source(source_id)
     except HTTPException:
         raise
     except Exception as exc:
         await log_event("fetch", "error", f"Errore CSV: {exc}", {"source_id": source_id})
         raise HTTPException(400, str(exc)) from exc
+    oos = res.pop("_oos")
+    await _sync_listings()
+    await _notify_out_of_stock(oos)
+    return res
 
 
 # -- Routes: Products --
@@ -549,6 +604,20 @@ async def _publish_one(product: dict, mode: str, settings: dict) -> Listing:
     return listing
 
 
+async def _mark_listing_error(product: dict, message: str) -> None:
+    """Record a failed live publish so it shows in Inserzioni without touching a working listing."""
+    existing = await db.listings.find_one({"product_id": product["id"]}, {"_id": 0})
+    if existing and existing.get("mode") == "live" and existing.get("status") != "ERROR":
+        await db.listings.update_one({"id": existing["id"]}, {"$set": {"error": message[:500], "last_synced_at": now_iso()}})
+        return
+    base = {"sku": product["sku"], "title": product["title"], "price": product["price"], "quantity": product["quantity"],
+            "status": "ERROR", "mode": "live", "error": message[:500], "last_synced_at": now_iso()}
+    if existing:
+        await db.listings.update_one({"id": existing["id"]}, {"$set": base})
+    else:
+        await db.listings.insert_one(Listing(product_id=product["id"], ebay_item_id="—", **base).model_dump())
+
+
 async def _publish_context() -> tuple[str, dict]:
     mode = await publish_mode()
     settings = await get_ebay_settings()
@@ -573,6 +642,7 @@ async def bulk_publish(payload: BulkPublish):
             published.append(listing.ebay_item_id)
         except ebay.EbayError as exc:
             errors.append({"sku": prod["sku"], "error": str(exc)})
+            await _mark_listing_error(prod, str(exc))
     label = "eBay LIVE" if mode == "live" else "eBay (MOCK)"
     await log_event(
         "publish",
@@ -592,6 +662,7 @@ async def publish_one(product_id: str):
     try:
         listing = await _publish_one(prod, mode, settings)
     except ebay.EbayError as exc:
+        await _mark_listing_error(prod, str(exc))
         await log_event("publish", "error", f"Errore pubblicazione {prod['sku']}: {exc}", {"mode": mode})
         raise HTTPException(502, str(exc)) from exc
     await log_event("publish", "success", f"Pubblicato su eBay: {prod['title']}", {"ebay_item_id": listing.ebay_item_id, "mode": mode})
@@ -622,18 +693,22 @@ async def list_listings():
 # -- Routes: Stock sync --
 async def _sync_all_stock() -> dict:
     sources = await db.csv_sources.find({}, {"_id": 0}).to_list(500)
-    totals = {"sources": 0, "imported": 0, "updated": 0, "rows": 0}
+    totals = {"sources": 0, "imported": 0, "updated": 0, "rows": 0, "went_out_of_stock": 0}
+    oos: List[dict] = []
     for s in sources:
         try:
             r = await _import_source(s["id"])
+            oos.extend(r.pop("_oos"))
             totals["sources"] += 1
             totals["imported"] += r["imported"]
             totals["updated"] += r["updated"]
             totals["rows"] += r["rows"]
         except Exception as exc:
             await log_event("stock_sync", "error", f"Errore sync {s['name']}: {exc}", {"source_id": s["id"]})
+    totals["went_out_of_stock"] = len(oos)
     totals.update(await _sync_listings())
     await log_event("stock_sync", "success", "Sync stock completato", totals)
+    await _notify_out_of_stock(oos)
     return totals
 
 
@@ -645,7 +720,9 @@ async def _sync_listings() -> dict:
         prod = await db.products.find_one({"id": lst["product_id"]}, {"_id": 0})
         if not prod:
             continue
-        if lst.get("mode") == "live" and lst.get("offer_id"):
+        if lst.get("mode") == "live":
+            if not lst.get("offer_id"):
+                continue
             live_items.append({"listing_id": lst["id"], "sku": prod["sku"], "offer_id": lst["offer_id"],
                                "quantity": prod["quantity"], "price": prod["price"]})
             continue
@@ -705,6 +782,42 @@ async def dashboard_stats():
 
 
 # -- eBay OAuth & settings --
+@api_router.get("/ebay/readiness")
+async def ebay_readiness():
+    st = await ebay.status(db)
+    settings = await get_ebay_settings()
+    missing_settings = [f for f in EBAY_SETTINGS_FIELDS if not settings.get(f)]
+    sources = await db.csv_sources.find({}, {"_id": 0, "id": 1, "name": 1, "ebay_category_id": 1, "aspect_mapping": 1}).to_list(100)
+    aspect_issues = []
+    if st["configured"]:
+        for s in sources:
+            cat = s.get("ebay_category_id") or settings.get("category_id")
+            if not cat:
+                aspect_issues.append({"source_id": s["id"], "source": s["name"], "issue": "Nessuna categoria eBay scelta"})
+                continue
+            try:
+                req = await ebay.required_aspects(cat)
+            except ebay.EbayError as exc:
+                aspect_issues.append({"source_id": s["id"], "source": s["name"], "issue": str(exc)[:200]})
+                continue
+            rules = s.get("aspect_mapping") or {}
+            miss = [n for n in req if not (rules.get(n, {}).get("column") or (rules.get(n, {}).get("value") or "").strip())]
+            if miss:
+                aspect_issues.append({"source_id": s["id"], "source": s["name"], "issue": f"Mancano: {', '.join(miss)}"})
+    in_stock = await db.products.count_documents({"quantity": {"$gt": 0}})
+    live = await db.listings.count_documents({"mode": "live", "status": {"$ne": "ENDED"}})
+    last_err = await db.sync_logs.find_one({"kind": "publish", "status": "error", "details.mode": "live"}, {"_id": 0}, sort=[("created_at", -1)])
+    steps = [
+        {"key": "credentials", "done": st["configured"]},
+        {"key": "connected", "done": st["connected"]},
+        {"key": "settings", "done": not missing_settings, "missing": missing_settings},
+        {"key": "aspects", "done": bool(sources) and not aspect_issues, "issues": aspect_issues},
+        {"key": "products", "done": in_stock > 0, "count": in_stock},
+        {"key": "first_listing", "done": live > 0, "count": live},
+    ]
+    return {"steps": steps, "last_error": last_err}
+
+
 @api_router.get("/ebay/status")
 async def ebay_status():
     return {**(await ebay.status(db)), "settings": await get_ebay_settings(), "mode": await publish_mode()}
