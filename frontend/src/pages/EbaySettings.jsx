@@ -84,6 +84,7 @@ export default function EbaySettings() {
   const [refreshKey, setRefreshKey] = useState(0);
   const [locOpen, setLocOpen] = useState(false);
   const [optingIn, setOptingIn] = useState(false);
+  const [connectUrl, setConnectUrl] = useState("");
   const callbackUrl = `${API}/ebay/callback`;
 
   const load = async () => {
@@ -104,12 +105,38 @@ export default function EbaySettings() {
     if (s) setParams({}, { replace: true });
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // While the eBay tab is open, poll until the callback stores the token
+  useEffect(() => {
+    if (!connectUrl || status?.connected) return undefined;
+    let tries = 0;
+    const t = setInterval(async () => {
+      tries += 1;
+      const { data } = await api.get("/ebay/status");
+      if (data.connected) {
+        setStatus(data);
+        setSettings(data.settings);
+        setConnectUrl("");
+        setRefreshKey((k) => k + 1);
+        toast.success("Account eBay collegato");
+      }
+      if (tries > 100) clearInterval(t);
+    }, 3000);
+    return () => clearInterval(t);
+  }, [connectUrl, status?.connected]);
+
   const connect = async () => {
+    // open the tab synchronously inside the click so popup blockers allow it; eBay refuses to load inside the preview frame
+    const tab = window.open("about:blank", "_blank");
     try {
       const { data } = await api.get("/ebay/connect");
-      window.location.assign(data.url);
+      setConnectUrl(data.url);
+      if (tab) {
+        tab.opener = null;
+        tab.location.href = data.url;
+      }
     } catch (e) {
-      toast.error(e?.response?.data?.detail || "Impossibile avviare il collegamento");
+      if (tab) tab.close();
+      toast.error(formatApiError(e, "Impossibile avviare il collegamento"));
     }
   };
 
@@ -188,6 +215,15 @@ export default function EbaySettings() {
             <Button data-testid="ebay-connect" onClick={connect} disabled={!status?.configured} className="w-full bg-[#0053A0] hover:bg-[#003F7D] text-white">
               <Plug className="w-4 h-4 mr-2" /> Collega account eBay
             </Button>
+          )}
+          {connectUrl && !status?.connected && (
+            <div data-testid="ebay-connect-waiting" className="rounded-md border border-[#BFDBFE] bg-[#EFF6FF] p-3 text-xs text-[#1E3A8A] space-y-1.5">
+              <div className="font-semibold">Accesso a eBay aperto in una nuova scheda</div>
+              <div>Accedi e premi &quot;Accetto&quot;. Questa pagina si aggiorna da sola appena il collegamento è fatto.</div>
+              <a data-testid="ebay-connect-link" href={connectUrl} target="_blank" rel="noopener noreferrer" className="inline-block font-semibold underline">
+                Non si è aperta nessuna scheda? Clicca qui per aprire eBay
+              </a>
+            </div>
           )}
         </div>
 
