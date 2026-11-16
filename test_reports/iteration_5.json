@@ -1,0 +1,23 @@
+{
+  "summary": "Frontend-only retest of the eBay connect fix on /ebay with temporary account test_qa@example.com. Clicking [data-testid=ebay-connect] opens a NEW popup tab; the original tab stays on /ebay. Popup redirect chain: auth.ebay.com/oauth2/authorize -> auth2.ebay.it/oauth2/consents -> signin.ebay.it/signin -> www.ebay.it/splashui/captcha ('Misura di sicurezza | eBay' = eBay bot protection for automated browser, acceptable). No OAuth error (invalid_request/unauthorized_client/redirect_uri) anywhere in the chain; client_id, RuName, scopes (sell.inventory + sell.account), state, locale were carried through. Waiting box appears with the expected text; fallback link href starts with https://auth.ebay.com/oauth2/authorize, contains client_id, redirect_uri, response_type=code, scope (sell.inventory), state; target=_blank. Polling: 5 GET /api/ebay/status calls in ~15s after click, connected=false so the box stays. Readiness checklist renders, 0 console errors. /dashboard and /catalog load fine. eBay login/consent NOT completed.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": [],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "EbaySettings polling interval: api.get('/ebay/status') inside setInterval has no try/catch; a transient network error would produce an unhandled promise rejection on every tick (minor).",
+    "Polling stops silently after ~5 min (100 tries) with no UI hint; if user takes longer they must reload the page (minor UX).",
+    "Connect button is disabled until /ebay/status loads (status?.configured) - fine, just noting it's briefly disabled on page load."
+  ],
+  "updated_files": [],
+  "success_rate": {"backend": "N/A (skipped)", "frontend": "100%"},
+  "test_credentials": "Temporary test_qa@example.com / TestQa-2026!x worked. Did NOT use owner account.",
+  "seed_data_creation": "None. One ebay_states state record created by GET /api/ebay/connect (normal behavior).",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Iterations 1-5 passed. eBay connect opens new tab correctly; eBay serves captcha to headless browsers on signin.ebay.it, which is expected. Seller account still not connected; publishing still MOCK."
+}
