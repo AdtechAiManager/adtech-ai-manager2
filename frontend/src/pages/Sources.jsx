@@ -2,18 +2,17 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger, DialogFooter } from "@/components/ui/dialog";
-import { Label } from "@/components/ui/label";
-import { Trash2, Plus, Download, Settings2, Database, ExternalLink } from "lucide-react";
+import { NewSourceDialog } from "@/components/NewSourceDialog";
+import { PricingDialog } from "@/components/PricingDialog";
+import { Trash2, Plus, Download, Settings2, Database, ExternalLink, Percent, FileUp } from "lucide-react";
 import { toast } from "sonner";
 
-const SAMPLE = `${process.env.REACT_APP_BACKEND_URL}/api/sample-csv`;
+const ROUNDING_LABEL = { ".90": ",90", ".99": ",99", integer: "intero", none: "nessuno" };
 
 export default function Sources() {
   const [sources, setSources] = useState([]);
   const [open, setOpen] = useState(false);
-  const [form, setForm] = useState({ name: "", url: "" });
+  const [pricingSrc, setPricingSrc] = useState(null);
   const [busy, setBusy] = useState(null);
 
   const load = async () => {
@@ -22,13 +21,21 @@ export default function Sources() {
   };
   useEffect(() => { load(); }, []);
 
-  const create = async () => {
-    if (!form.name || !form.url) return toast.error("Nome e URL obbligatori");
-    await api.post("/csv-sources", form);
-    setForm({ name: "", url: "" });
-    setOpen(false);
-    toast.success("Fonte CSV creata");
-    load();
+  const uploadNew = async (id, file) => {
+    if (!file) return;
+    const fd = new FormData();
+    fd.append("file", file);
+    setBusy(id);
+    try {
+      await api.post(`/csv-sources/${id}/upload`, fd);
+      const { data } = await api.post(`/csv-sources/${id}/fetch`);
+      toast.success(`File caricato: ${data.imported} nuovi, ${data.updated} aggiornati`);
+      load();
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || "Errore caricamento file");
+    } finally {
+      setBusy(null);
+    }
   };
 
   const fetchNow = async (id) => {
@@ -55,36 +62,13 @@ export default function Sources() {
       <div className="flex items-start justify-between gap-6 flex-wrap">
         <div>
           <h2 className="font-heading text-3xl font-semibold tracking-tight">Fonti CSV fornitori</h2>
-          <p className="text-[#6B7280] mt-1">Configura gli URL dei listini CSV dei tuoi fornitori. Il sistema li scarica e sincronizza ogni ora.</p>
+          <p className="text-[#6B7280] mt-1">Configura i listini dei fornitori via URL (sincronizzati ogni ora) o caricando il file CSV.</p>
         </div>
-        <Dialog open={open} onOpenChange={setOpen}>
-          <DialogTrigger asChild>
-            <Button data-testid="sources-add-btn" className="bg-[#0053A0] hover:bg-[#003F7D] text-white">
-              <Plus className="w-4 h-4 mr-2" /> Nuova fonte
-            </Button>
-          </DialogTrigger>
-          <DialogContent className="sm:max-w-lg">
-            <DialogHeader>
-              <DialogTitle className="font-heading">Aggiungi fonte CSV</DialogTitle>
-            </DialogHeader>
-            <div className="space-y-4 py-2">
-              <div>
-                <Label htmlFor="src-name">Nome fornitore</Label>
-                <Input data-testid="src-name" id="src-name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="es. Fornitore Rossi" />
-              </div>
-              <div>
-                <Label htmlFor="src-url">URL del CSV</Label>
-                <Input data-testid="src-url" id="src-url" value={form.url} onChange={(e) => setForm({ ...form, url: e.target.value })} placeholder="https://..." />
-                <button type="button" onClick={() => setForm({ ...form, url: SAMPLE, name: form.name || "Demo Products" })} className="text-xs text-[#0053A0] mt-1 hover:underline">
-                  Usa URL di esempio
-                </button>
-              </div>
-            </div>
-            <DialogFooter>
-              <Button data-testid="src-save" onClick={create} className="bg-[#0053A0] hover:bg-[#003F7D] text-white">Salva</Button>
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
+        <Button data-testid="sources-add-btn" onClick={() => setOpen(true)} className="bg-[#0053A0] hover:bg-[#003F7D] text-white">
+          <Plus className="w-4 h-4 mr-2" /> Nuova fonte
+        </Button>
+        <NewSourceDialog open={open} onOpenChange={setOpen} onCreated={load} />
+        <PricingDialog source={pricingSrc} open={!!pricingSrc} onOpenChange={(v) => !v && setPricingSrc(null)} onSaved={load} />
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -100,33 +84,55 @@ export default function Sources() {
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
                 <div className="font-heading font-semibold tracking-tight truncate">{s.name}</div>
-                <a href={s.url} target="_blank" rel="noreferrer" className="text-xs text-[#0053A0] hover:underline inline-flex items-center gap-1 mt-1 break-all">
-                  {s.url.length > 50 ? s.url.slice(0, 50) + "…" : s.url} <ExternalLink className="w-3 h-3" />
-                </a>
+                {s.kind === "upload" ? (
+                  <div className="text-xs text-[#6B7280] inline-flex items-center gap-1 mt-1 break-all">
+                    <FileUp className="w-3 h-3" /> {s.file_name || "file caricato"}
+                  </div>
+                ) : (
+                  <a href={s.url} target="_blank" rel="noreferrer" className="text-xs text-[#0053A0] hover:underline inline-flex items-center gap-1 mt-1 break-all">
+                    {s.url.length > 50 ? s.url.slice(0, 50) + "…" : s.url} <ExternalLink className="w-3 h-3" />
+                  </a>
+                )}
               </div>
               <button data-testid={`src-delete-${s.id}`} onClick={() => remove(s.id)} className="text-[#6B7280] hover:text-[#EF4444] transition-colors p-1">
                 <Trash2 className="w-4 h-4" />
               </button>
             </div>
-            <div className="mt-4 grid grid-cols-2 gap-2 text-xs">
+            <div className="mt-4 grid grid-cols-3 gap-2 text-xs">
               <div className="bg-[#F9FAFB] rounded-md p-2">
                 <div className="text-[10px] uppercase tracking-wider text-[#6B7280] font-semibold">Righe</div>
                 <div className="font-semibold">{s.row_count}</div>
+              </div>
+              <div className="bg-[#F9FAFB] rounded-md p-2">
+                <div className="text-[10px] uppercase tracking-wider text-[#6B7280] font-semibold">Prezzo</div>
+                <div data-testid={`src-pricing-label-${s.id}`} className="font-semibold truncate">+{s.markup_pct}% · {ROUNDING_LABEL[s.rounding] || s.rounding}</div>
               </div>
               <div className="bg-[#F9FAFB] rounded-md p-2">
                 <div className="text-[10px] uppercase tracking-wider text-[#6B7280] font-semibold">Ultimo fetch</div>
                 <div className="font-semibold truncate">{s.last_fetched_at ? new Date(s.last_fetched_at).toLocaleString("it-IT") : "—"}</div>
               </div>
             </div>
-            <div className="flex gap-2 mt-4">
-              <Button data-testid={`src-fetch-${s.id}`} onClick={() => fetchNow(s.id)} disabled={busy === s.id} variant="outline" className="flex-1">
-                <Download className="w-4 h-4 mr-1.5" /> {busy === s.id ? "Scarico…" : "Importa"}
-              </Button>
-              <Link to={`/sources/${s.id}/mapping`} className="flex-1">
+            <div className="grid grid-cols-3 gap-2 mt-4">
+              {s.kind === "upload" ? (
+                <label className="w-full">
+                  <input data-testid={`src-reupload-${s.id}`} type="file" accept=".csv,text/csv,text/plain" className="hidden" onChange={(e) => { uploadNew(s.id, e.target.files?.[0]); e.target.value = ""; }} />
+                  <span className={`inline-flex w-full items-center justify-center h-9 rounded-md border border-[#E5E7EB] text-sm font-medium cursor-pointer hover:bg-[#F3F4F6] ${busy === s.id ? "opacity-50 pointer-events-none" : ""}`}>
+                    <FileUp className="w-4 h-4 mr-1.5" /> File
+                  </span>
+                </label>
+              ) : (
+                <Button data-testid={`src-fetch-${s.id}`} onClick={() => fetchNow(s.id)} disabled={busy === s.id} variant="outline">
+                  <Download className="w-4 h-4 mr-1.5" /> {busy === s.id ? "…" : "Importa"}
+                </Button>
+              )}
+              <Link to={`/sources/${s.id}/mapping`}>
                 <Button data-testid={`src-map-${s.id}`} variant="outline" className="w-full">
                   <Settings2 className="w-4 h-4 mr-1.5" /> Mapping
                 </Button>
               </Link>
+              <Button data-testid={`src-pricing-${s.id}`} variant="outline" onClick={() => setPricingSrc(s)}>
+                <Percent className="w-4 h-4 mr-1.5" /> Prezzo
+              </Button>
             </div>
           </div>
         ))}

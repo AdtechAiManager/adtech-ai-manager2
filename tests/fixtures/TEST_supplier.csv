@@ -1,0 +1,13 @@
+sku;name;price;stock;description;category;image
+SKU-001;Olio extravergine 500ml;9,90;120;Olio d'oliva italiano premium;Alimentari;https://images.unsplash.com/photo-1611930021592-a8cfd5319ceb?w=400
+SKU-002;Pasta artigianale 500g;3,50;340;Pasta di grano duro trafilata al bronzo;Alimentari;
+SKU-003;Caffè espresso 1kg;18,00;85;Miscela arabica 100%;Alimentari;
+SKU-004;Aceto balsamico 250ml;14,20;60;Aceto balsamico di Modena IGP;Alimentari;
+SKU-005;Passata pomodoro 700g;2,80;0;Pomodori italiani 100%;Alimentari;
+SKU-006;Taralli classici 400g;4,10;210;Taralli pugliesi;Alimentari;
+SKU-007;Vino rosso DOC 750ml;12,50;45;Chianti classico 2022;Vini;
+SKU-008;Limoncello 500ml;16,90;30;Liquore di limoni costiera amalfitana;Vini;
+SKU-009;Cioccolato fondente 70% 100g;3,20;180;Cioccolato artigianale;Alimentari;
+SKU-010;Miele millefiori 500g;8,50;0;Miele italiano biologico;Alimentari;
+SKU-011;Parmigiano 24m 1kg;28,00;25;Parmigiano Reggiano DOP stagionato 24 mesi;Formaggi;
+SKU-012;Prosciutto crudo 150g;9,40;90;Prosciutto di Parma DOP;Salumi;

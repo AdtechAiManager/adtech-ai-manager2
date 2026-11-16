@@ -1,0 +1,229 @@
+"""eBay Production Sell Inventory API client (OAuth Authorization Code)."""
+import base64
+import os
+import secrets
+import time
+from datetime import datetime, timezone
+from typing import Optional
+from urllib.parse import urlencode
+
+import httpx
+from cryptography.fernet import Fernet
+
+AUTH_URL = "https://auth.ebay.com/oauth2/authorize"
+TOKEN_URL = "https://api.ebay.com/identity/v1/oauth2/token"
+INVENTORY_API = "https://api.ebay.com/sell/inventory/v1"
+ACCOUNT_API = "https://api.ebay.com/sell/account/v1"
+SCOPES = [
+    "https://api.ebay.com/oauth/api_scope/sell.inventory",
+    "https://api.ebay.com/oauth/api_scope/sell.account",
+]
+MARKETPLACE = "EBAY_IT"
+TOKEN_DOC_ID = "default"
+
+
+class EbayError(Exception):
+    pass
+
+
+def _cfg() -> dict:
+    return {
+        "client_id": os.environ.get("EBAY_CLIENT_ID", ""),
+        "client_secret": os.environ.get("EBAY_CLIENT_SECRET", ""),
+        "runame": os.environ.get("EBAY_RUNAME", ""),
+    }
+
+
+def is_configured() -> bool:
+    c = _cfg()
+    return bool(c["client_id"] and c["client_secret"] and c["runame"])
+
+
+async def _fernet(db) -> Fernet:
+    doc = await db.app_config.find_one({"key": "token_encryption_key"})
+    if not doc:
+        key = Fernet.generate_key().decode()
+        await db.app_config.update_one(
+            {"key": "token_encryption_key"}, {"$setOnInsert": {"value": key}}, upsert=True
+        )
+        doc = await db.app_config.find_one({"key": "token_encryption_key"})
+    return Fernet(doc["value"].encode())
+
+
+def _basic_headers() -> dict:
+    c = _cfg()
+    raw = base64.b64encode(f"{c['client_id']}:{c['client_secret']}".encode()).decode()
+    return {"Authorization": f"Basic {raw}", "Content-Type": "application/x-www-form-urlencoded"}
+
+
+async def build_connect_url(db) -> str:
+    if not is_configured():
+        raise EbayError("Credenziali eBay non configurate")
+    state = secrets.token_urlsafe(32)
+    await db.ebay_states.insert_one({"state": state, "created_at": datetime.now(timezone.utc).isoformat()})
+    q = urlencode({
+        "client_id": _cfg()["client_id"],
+        "response_type": "code",
+        "redirect_uri": _cfg()["runame"],
+        "scope": " ".join(SCOPES),
+        "state": state,
+        "locale": "it-IT",
+    })
+    return f"{AUTH_URL}?{q}"
+
+
+async def _token_request(data: dict) -> dict:
+    async with httpx.AsyncClient(timeout=20) as c:
+        r = await c.post(TOKEN_URL, headers=_basic_headers(), data=data)
+    if r.status_code >= 400:
+        raise EbayError(f"Token eBay rifiutato ({r.status_code}): {r.text[:300]}")
+    return r.json()
+
+
+async def handle_callback(db, code: str, state: str) -> None:
+    s = await db.ebay_states.find_one_and_delete({"state": state})
+    if not s:
+        raise EbayError("State OAuth non valido o scaduto")
+    data = await _token_request({"grant_type": "authorization_code", "code": code, "redirect_uri": _cfg()["runame"]})
+    f = await _fernet(db)
+    now = int(time.time())
+    await db.ebay_tokens.update_one(
+        {"id": TOKEN_DOC_ID},
+        {"$set": {
+            "id": TOKEN_DOC_ID,
+            "access_token": f.encrypt(data["access_token"].encode()).decode(),
+            "refresh_token": f.encrypt(data["refresh_token"].encode()).decode(),
+            "access_expires_at": now + int(data.get("expires_in", 7200)),
+            "refresh_expires_at": now + int(data.get("refresh_token_expires_in", 0)),
+            "connected_at": datetime.now(timezone.utc).isoformat(),
+        }},
+        upsert=True,
+    )
+
+
+async def status(db) -> dict:
+    doc = await db.ebay_tokens.find_one({"id": TOKEN_DOC_ID}, {"_id": 0})
+    return {
+        "configured": is_configured(),
+        "connected": bool(doc),
+        "connected_at": doc.get("connected_at") if doc else None,
+        "refresh_expires_at": doc.get("refresh_expires_at") if doc else None,
+        "marketplace": MARKETPLACE,
+    }
+
+
+async def disconnect(db) -> None:
+    await db.ebay_tokens.delete_one({"id": TOKEN_DOC_ID})
+
+
+async def _access_token(db, force_refresh: bool = False) -> str:
+    doc = await db.ebay_tokens.find_one({"id": TOKEN_DOC_ID})
+    if not doc:
+        raise EbayError("Account eBay non collegato")
+    f = await _fernet(db)
+    if force_refresh or int(time.time()) >= doc["access_expires_at"] - 60:
+        try:
+            data = await _token_request({
+                "grant_type": "refresh_token",
+                "refresh_token": f.decrypt(doc["refresh_token"].encode()).decode(),
+                "scope": " ".join(SCOPES),
+            })
+        except EbayError:
+            await disconnect(db)
+            raise EbayError("Autorizzazione eBay scaduta: ricollega l'account")
+        upd = {
+            "access_token": f.encrypt(data["access_token"].encode()).decode(),
+            "access_expires_at": int(time.time()) + int(data.get("expires_in", 7200)),
+        }
+        await db.ebay_tokens.update_one({"id": TOKEN_DOC_ID}, {"$set": upd})
+        return data["access_token"]
+    return f.decrypt(doc["access_token"].encode()).decode()
+
+
+async def api(db, method: str, url: str, json: Optional[dict] = None) -> dict:
+    token = await _access_token(db)
+    headers = {"Content-Type": "application/json", "Content-Language": "it-IT", "Accept-Language": "it-IT"}
+    async with httpx.AsyncClient(timeout=30) as c:
+        r = await c.request(method, url, json=json, headers={**headers, "Authorization": f"Bearer {token}"})
+        if r.status_code == 401:
+            token = await _access_token(db, force_refresh=True)
+            r = await c.request(method, url, json=json, headers={**headers, "Authorization": f"Bearer {token}"})
+    if r.status_code >= 400:
+        raise EbayError(f"eBay {r.status_code}: {r.text[:500]}")
+    return r.json() if r.content else {}
+
+
+async def list_policies(db) -> dict:
+    out = {}
+    for kind, key in (("payment_policy", "paymentPolicies"), ("fulfillment_policy", "fulfillmentPolicies"), ("return_policy", "returnPolicies")):
+        data = await api(db, "GET", f"{ACCOUNT_API}/{kind}?marketplace_id={MARKETPLACE}")
+        id_key = {"payment_policy": "paymentPolicyId", "fulfillment_policy": "fulfillmentPolicyId", "return_policy": "returnPolicyId"}[kind]
+        out[kind] = [{"id": p[id_key], "name": p.get("name", p[id_key])} for p in data.get(key, [])]
+    locs = await api(db, "GET", f"{INVENTORY_API}/location?limit=100")
+    out["locations"] = [{"id": loc["merchantLocationKey"], "name": loc.get("name") or loc["merchantLocationKey"]} for loc in locs.get("locations", [])]
+    return out
+
+
+def _inventory_item(product: dict, condition: str) -> dict:
+    product_block = {"title": product["title"][:80], "description": product.get("description") or product["title"]}
+    if product.get("image", "").startswith("https://"):
+        product_block["imageUrls"] = [product["image"]]
+    return {
+        "availability": {"shipToLocationAvailability": {"quantity": product["quantity"]}},
+        "condition": condition,
+        "product": product_block,
+    }
+
+
+async def publish(db, product: dict, settings: dict, existing_offer_id: Optional[str] = None) -> dict:
+    """Create/replace inventory item, create offer (if new), publish. Returns offer_id + listing_id."""
+    sku = product["sku"]
+    await api(db, "PUT", f"{INVENTORY_API}/inventory_item/{sku}", _inventory_item(product, settings.get("condition") or "NEW"))
+    category_id = product.get("category") if str(product.get("category", "")).isdigit() else settings["category_id"]
+    offer = {
+        "sku": sku,
+        "marketplaceId": MARKETPLACE,
+        "format": "FIXED_PRICE",
+        "availableQuantity": product["quantity"],
+        "categoryId": category_id,
+        "listingDescription": product.get("description") or product["title"],
+        "listingDuration": "GTC",
+        "merchantLocationKey": settings["merchant_location_key"],
+        "pricingSummary": {"price": {"value": f"{product['price']:.2f}", "currency": "EUR"}},
+        "listingPolicies": {
+            "paymentPolicyId": settings["payment_policy_id"],
+            "fulfillmentPolicyId": settings["fulfillment_policy_id"],
+            "returnPolicyId": settings["return_policy_id"],
+        },
+    }
+    offer_id = existing_offer_id
+    if offer_id:
+        await api(db, "PUT", f"{INVENTORY_API}/offer/{offer_id}", offer)
+    else:
+        created = await api(db, "POST", f"{INVENTORY_API}/offer", offer)
+        offer_id = created["offerId"]
+    published = await api(db, "POST", f"{INVENTORY_API}/offer/{offer_id}/publish")
+    return {"offer_id": offer_id, "listing_id": published.get("listingId")}
+
+
+async def update_price_quantity(db, items: list[dict]) -> dict:
+    """items: [{sku, offer_id, quantity, price}] — max 25 per call."""
+    results = []
+    for i in range(0, len(items), 25):
+        chunk = items[i:i + 25]
+        payload = {"requests": [{
+            "sku": it["sku"],
+            "shipToLocationAvailability": {"quantity": it["quantity"]},
+            "offers": [{
+                "offerId": it["offer_id"],
+                "availableQuantity": it["quantity"],
+                "price": {"value": f"{it['price']:.2f}", "currency": "EUR"},
+            }],
+        } for it in chunk]}
+        data = await api(db, "POST", f"{INVENTORY_API}/bulk_update_price_quantity", payload)
+        results.extend(data.get("responses", []))
+    return {"responses": results}
+
+
+async def withdraw(db, offer_id: str) -> None:
+    await api(db, "POST", f"{INVENTORY_API}/offer/{offer_id}/withdraw")

@@ -8,6 +8,7 @@ import Mapping from "@/pages/Mapping";
 import Catalog from "@/pages/Catalog";
 import Listings from "@/pages/Listings";
 import Logs from "@/pages/Logs";
+import EbaySettings from "@/pages/EbaySettings";
 
 function App() {
   return (
@@ -22,6 +23,7 @@ function App() {
             <Route path="/catalog" element={<Catalog />} />
             <Route path="/listings" element={<Listings />} />
             <Route path="/logs" element={<Logs />} />
+            <Route path="/ebay" element={<EbaySettings />} />
           </Route>
         </Routes>
       </BrowserRouter>

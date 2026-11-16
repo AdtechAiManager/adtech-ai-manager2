@@ -2,6 +2,7 @@ import asyncio
 import csv
 import io
 import logging
+import math
 import os
 import secrets as pysecrets
 import uuid
@@ -12,7 +13,8 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, HTTPException, Header, Query
+from fastapi import APIRouter, BackgroundTasks, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi.responses import PlainTextResponse, RedirectResponse
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, ConfigDict, Field
 from pymongo import ASCENDING, DESCENDING, IndexModel
@@ -21,11 +23,14 @@ from starlette.middleware.cors import CORSMiddleware
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
 
+import ebay  # noqa: E402  (reads env after load_dotenv)
+
 # -- Config --
 mongo_url = os.environ["MONGO_URL"]
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ["DB_NAME"]]
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_CRON_SECRET", "")
+
 
 # Mock product images for demo flows
 MOCK_IMAGES = [
@@ -56,6 +61,9 @@ INDEXES: dict[str, list[IndexModel]] = {
         IndexModel([("id", ASCENDING)], name="id", unique=True),
         IndexModel([("created_at", DESCENDING)], name="created_desc"),
     ],
+    "ebay_tokens": [IndexModel([("id", ASCENDING)], name="id", unique=True)],
+    "ebay_states": [IndexModel([("state", ASCENDING)], name="state", unique=True)],
+    "app_config": [IndexModel([("key", ASCENDING)], name="key", unique=True)],
 }
 
 
@@ -84,6 +92,14 @@ class CsvSourceCreate(BaseModel):
     url: str
 
 
+ROUNDING_MODES = {"none", ".90", ".99", "integer"}
+
+
+class PricingRule(BaseModel):
+    markup_pct: float = Field(0.0, ge=-90, le=1000)
+    rounding: str = ".90"
+
+
 class ColumnMapping(BaseModel):
     sku: Optional[str] = None
     title: Optional[str] = None
@@ -98,7 +114,11 @@ class CsvSource(BaseModel):
     model_config = ConfigDict(extra="ignore")
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     name: str
-    url: str
+    kind: str = "url"  # url | upload
+    url: str = ""
+    file_name: Optional[str] = None
+    markup_pct: float = 0.0
+    rounding: str = ".90"
     mapping: ColumnMapping = Field(default_factory=ColumnMapping)
     headers: List[str] = Field(default_factory=list)
     last_fetched_at: Optional[str] = None
@@ -112,6 +132,7 @@ class Product(BaseModel):
     source_id: str
     sku: str
     title: str
+    cost_price: float = 0.0
     price: float = 0.0
     quantity: int = 0
     description: str = ""
@@ -130,7 +151,10 @@ class Listing(BaseModel):
     title: str
     price: float
     quantity: int
-    status: str = "ACTIVE"  # ACTIVE | OUT_OF_STOCK | ENDED
+    status: str = "ACTIVE"  # ACTIVE | OUT_OF_STOCK | ENDED | ERROR
+    mode: str = "mock"  # mock | live
+    offer_id: Optional[str] = None
+    error: Optional[str] = None
     last_synced_at: str = Field(default_factory=now_iso)
     created_at: str = Field(default_factory=now_iso)
 
@@ -158,6 +182,39 @@ async def fetch_csv_text(url: str) -> str:
         return resp.text
 
 
+async def source_text(doc: dict) -> str:
+    if doc.get("kind") == "upload":
+        file_doc = await db.csv_files.find_one({"source_id": doc["id"]}, {"_id": 0})
+        if not file_doc:
+            raise HTTPException(400, "Nessun file caricato per questa fonte")
+        return file_doc["text"]
+    return await fetch_csv_text(doc["url"])
+
+
+def decode_upload(raw: bytes) -> str:
+    for enc in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    raise HTTPException(400, "Codifica file non supportata")
+
+
+def apply_pricing(cost: float, markup_pct: float, rounding: str) -> float:
+    price = cost * (1 + markup_pct / 100)
+    if price <= 0:
+        return 0.0
+    if rounding == ".90":
+        base = math.floor(price)
+        price = base + 0.90 if price <= base + 0.90 else base + 1.90
+    elif rounding == ".99":
+        base = math.floor(price)
+        price = base + 0.99 if price <= base + 0.99 else base + 1.99
+    elif rounding == "integer":
+        price = math.ceil(price)
+    return round(price, 2)
+
+
 def parse_csv(text: str) -> tuple[list[str], list[dict[str, str]]]:
     # Try semicolon first (common in IT supplier exports), fall back to comma
     sample = text[:4096]
@@ -168,7 +225,8 @@ def parse_csv(text: str) -> tuple[list[str], list[dict[str, str]]]:
     return headers, rows
 
 
-def apply_mapping(row: dict, mapping: ColumnMapping, idx: int) -> dict:
+def apply_mapping(row: dict, src: "CsvSource", idx: int) -> dict:
+    mapping = src.mapping
     def g(key: Optional[str], default: str = "") -> str:
         if not key:
             return default
@@ -193,7 +251,8 @@ def apply_mapping(row: dict, mapping: ColumnMapping, idx: int) -> dict:
     return {
         "sku": g(mapping.sku) or f"SKU-{idx+1:05d}",
         "title": g(mapping.title) or f"Prodotto {idx+1}",
-        "price": to_float(g(mapping.price)),
+        "cost_price": to_float(g(mapping.price)),
+        "price": apply_pricing(to_float(g(mapping.price)), src.markup_pct, src.rounding),
         "quantity": to_int(g(mapping.quantity)),
         "description": g(mapping.description),
         "image": img,
@@ -204,7 +263,7 @@ def apply_mapping(row: dict, mapping: ColumnMapping, idx: int) -> dict:
 # -- Routes: Health --
 @api_router.get("/")
 async def root():
-    return {"message": "eBay CSV Sync API", "mode": "MOCK"}
+    return {"message": "eBay CSV Sync API", "mode": "LIVE" if ebay.is_configured() else "MOCK"}
 
 
 DEMO_CSV = """sku;name;price;stock;description;category;image
@@ -225,7 +284,6 @@ SKU-012;Prosciutto crudo 150g;9,40;90;Prosciutto di Parma DOP;Salumi;
 
 @api_router.get("/sample-csv")
 async def sample_csv():
-    from fastapi.responses import PlainTextResponse
     return PlainTextResponse(DEMO_CSV, media_type="text/csv")
 
 
@@ -244,9 +302,75 @@ async def list_sources():
     return [CsvSource(**d) for d in docs]
 
 
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+
+
+async def _store_upload(source_id: str, file: UploadFile) -> str:
+    raw = await file.read()
+    if len(raw) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "File troppo grande (max 20MB)")
+    if not raw.strip():
+        raise HTTPException(400, "File vuoto")
+    text = decode_upload(raw)
+    headers, _ = parse_csv(text)
+    if not headers:
+        raise HTTPException(400, "CSV senza intestazioni")
+    await db.csv_files.update_one(
+        {"source_id": source_id},
+        {"$set": {"source_id": source_id, "text": text, "uploaded_at": now_iso()}},
+        upsert=True,
+    )
+    return text
+
+
+@api_router.post("/csv-sources/upload", response_model=CsvSource)
+async def create_upload_source(name: str = Form(...), file: UploadFile = File(...)):
+    src = CsvSource(name=name, kind="upload", file_name=file.filename)
+    await _store_upload(src.id, file)
+    await db.csv_sources.insert_one(src.model_dump())
+    await log_event("fetch", "info", f"Fonte CSV caricata: {src.name} ({file.filename})", {"source_id": src.id})
+    return src
+
+
+@api_router.post("/csv-sources/{source_id}/upload", response_model=CsvSource)
+async def replace_upload(source_id: str, file: UploadFile = File(...)):
+    doc = await db.csv_sources.find_one({"id": source_id}, {"_id": 0})
+    if not doc:
+        raise HTTPException(404, "Source not found")
+    if doc.get("kind") != "upload":
+        raise HTTPException(400, "Questa fonte usa un URL, non un file")
+    await _store_upload(source_id, file)
+    await db.csv_sources.update_one({"id": source_id}, {"$set": {"file_name": file.filename}})
+    await log_event("fetch", "info", f"Nuovo file caricato: {file.filename}", {"source_id": source_id})
+    return CsvSource(**{**doc, "file_name": file.filename})
+
+
+@api_router.post("/csv-sources/{source_id}/pricing", response_model=CsvSource)
+async def set_pricing(source_id: str, rule: PricingRule):
+    if rule.rounding not in ROUNDING_MODES:
+        raise HTTPException(400, "Arrotondamento non valido")
+    doc = await db.csv_sources.find_one({"id": source_id}, {"_id": 0})
+    if not doc:
+        raise HTTPException(404, "Source not found")
+    await db.csv_sources.update_one({"id": source_id}, {"$set": rule.model_dump()})
+    async for p in db.products.find({"source_id": source_id}, {"_id": 0, "id": 1, "cost_price": 1}):
+        new_price = apply_pricing(p.get("cost_price", 0.0), rule.markup_pct, rule.rounding)
+        await db.products.update_one({"id": p["id"]}, {"$set": {"price": new_price, "updated_at": now_iso()}})
+    await log_event("fetch", "info", f"Regola prezzo aggiornata: +{rule.markup_pct}% / {rule.rounding}", {"source_id": source_id})
+    return CsvSource(**{**doc, **rule.model_dump()})
+
+
+@api_router.get("/pricing/preview")
+async def pricing_preview(cost: float, markup_pct: float = 0.0, rounding: str = ".90"):
+    return {"price": apply_pricing(cost, markup_pct, rounding)}
+
+
 @api_router.delete("/csv-sources/{source_id}")
 async def delete_source(source_id: str):
     await db.csv_sources.delete_one({"id": source_id})
+    await db.csv_files.delete_one({"source_id": source_id})
+    product_ids = [p["id"] async for p in db.products.find({"source_id": source_id}, {"_id": 0, "id": 1})]
+    await db.listings.delete_many({"product_id": {"$in": product_ids}, "mode": {"$ne": "live"}})
     await db.products.delete_many({"source_id": source_id})
     return {"ok": True}
 
@@ -267,7 +391,9 @@ async def preview_source(source_id: str, limit: int = Query(10, ge=1, le=50)):
     if not doc:
         raise HTTPException(404, "Source not found")
     try:
-        text = await fetch_csv_text(doc["url"])
+        text = await source_text(doc)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(400, f"Impossibile scaricare CSV: {exc}") from exc
     headers, rows = parse_csv(text)
@@ -281,12 +407,12 @@ async def _import_source(source_id: str) -> dict:
     if not doc:
         raise HTTPException(404, "Source not found")
     src = CsvSource(**doc)
-    text = await fetch_csv_text(src.url)
+    text = await source_text(doc)
     headers, rows = parse_csv(text)
 
     imported, updated = 0, 0
     for idx, row in enumerate(rows):
-        mapped = apply_mapping(row, src.mapping, idx)
+        mapped = apply_mapping(row, src, idx)
         existing = await db.products.find_one({"source_id": src.id, "sku": mapped["sku"]}, {"_id": 0})
         if existing:
             await db.products.update_one(
@@ -294,19 +420,6 @@ async def _import_source(source_id: str) -> dict:
                 {"$set": {**mapped, "updated_at": now_iso()}},
             )
             updated += 1
-            # if published, sync listing stock
-            if existing.get("published"):
-                await db.listings.update_one(
-                    {"product_id": existing["id"]},
-                    {
-                        "$set": {
-                            "price": mapped["price"],
-                            "quantity": mapped["quantity"],
-                            "status": "ACTIVE" if mapped["quantity"] > 0 else "OUT_OF_STOCK",
-                            "last_synced_at": now_iso(),
-                        }
-                    },
-                )
         else:
             prod = Product(source_id=src.id, **mapped)
             await db.products.insert_one(prod.model_dump())
@@ -352,53 +465,94 @@ def _mock_ebay_item_id() -> str:
     return "EB-" + pysecrets.token_hex(5).upper()
 
 
-async def _publish_one(product: dict) -> Listing:
+EBAY_SETTINGS_FIELDS = ("merchant_location_key", "payment_policy_id", "fulfillment_policy_id", "return_policy_id", "category_id")
+
+
+class EbaySettings(BaseModel):
+    merchant_location_key: str = ""
+    payment_policy_id: str = ""
+    fulfillment_policy_id: str = ""
+    return_policy_id: str = ""
+    category_id: str = ""
+    condition: str = "NEW"
+
+
+async def get_ebay_settings() -> dict:
+    doc = await db.app_config.find_one({"key": "ebay_settings"}, {"_id": 0})
+    return EbaySettings(**(doc or {}).get("value", {})).model_dump()
+
+
+async def publish_mode() -> str:
+    st = await ebay.status(db)
+    return "live" if st["configured"] and st["connected"] else "mock"
+
+
+def _stock_status(qty: int) -> str:
+    return "ACTIVE" if qty > 0 else "OUT_OF_STOCK"
+
+
+async def _publish_one(product: dict, mode: str, settings: dict) -> Listing:
     existing = await db.listings.find_one({"product_id": product["id"]}, {"_id": 0})
+    base = {
+        "title": product["title"],
+        "sku": product["sku"],
+        "price": product["price"],
+        "quantity": product["quantity"],
+        "status": _stock_status(product["quantity"]),
+        "mode": mode,
+        "error": None,
+        "last_synced_at": now_iso(),
+    }
+    if mode == "live":
+        prev_offer = existing.get("offer_id") if existing and existing.get("mode") == "live" else None
+        res = await ebay.publish(db, product, settings, prev_offer)
+        base["offer_id"] = res["offer_id"]
+        item_id = res.get("listing_id") or (existing or {}).get("ebay_item_id") or res["offer_id"]
+    else:
+        item_id = (existing or {}).get("ebay_item_id") if existing and existing.get("mode", "mock") == "mock" else _mock_ebay_item_id()
+    base["ebay_item_id"] = item_id
     if existing:
-        await db.listings.update_one(
-            {"product_id": product["id"]},
-            {
-                "$set": {
-                    "title": product["title"],
-                    "sku": product["sku"],
-                    "price": product["price"],
-                    "quantity": product["quantity"],
-                    "status": "ACTIVE" if product["quantity"] > 0 else "OUT_OF_STOCK",
-                    "last_synced_at": now_iso(),
-                }
-            },
-        )
-        return Listing(**{**existing, "title": product["title"], "price": product["price"], "quantity": product["quantity"]})
-    listing = Listing(
-        product_id=product["id"],
-        ebay_item_id=_mock_ebay_item_id(),
-        sku=product["sku"],
-        title=product["title"],
-        price=product["price"],
-        quantity=product["quantity"],
-        status="ACTIVE" if product["quantity"] > 0 else "OUT_OF_STOCK",
-    )
-    await db.listings.insert_one(listing.model_dump())
+        await db.listings.update_one({"product_id": product["id"]}, {"$set": base})
+        listing = Listing(**{**existing, **base})
+    else:
+        listing = Listing(product_id=product["id"], **base)
+        await db.listings.insert_one(listing.model_dump())
     await db.products.update_one({"id": product["id"]}, {"$set": {"published": True}})
     return listing
 
 
+async def _publish_context() -> tuple[str, dict]:
+    mode = await publish_mode()
+    settings = await get_ebay_settings()
+    if mode == "live":
+        missing = [f for f in EBAY_SETTINGS_FIELDS if not settings.get(f)]
+        if missing:
+            raise HTTPException(400, f"Completa le impostazioni eBay prima di pubblicare: {', '.join(missing)}")
+    return mode, settings
+
+
 @api_router.post("/products/bulk-publish")
 async def bulk_publish(payload: BulkPublish):
+    mode, settings = await _publish_context()
     published: List[str] = []
+    errors: List[dict] = []
     for pid in payload.product_ids:
         prod = await db.products.find_one({"id": pid}, {"_id": 0})
         if not prod:
             continue
-        listing = await _publish_one(prod)
-        published.append(listing.ebay_item_id)
+        try:
+            listing = await _publish_one(prod, mode, settings)
+            published.append(listing.ebay_item_id)
+        except ebay.EbayError as exc:
+            errors.append({"sku": prod["sku"], "error": str(exc)})
+    label = "eBay LIVE" if mode == "live" else "eBay (MOCK)"
     await log_event(
         "publish",
-        "success",
-        f"Pubblicati {len(published)} prodotti su eBay (MOCK)",
-        {"items": published},
+        "error" if errors and not published else "success",
+        f"Pubblicati {len(published)} prodotti su {label}" + (f", {len(errors)} errori" if errors else ""),
+        {"items": published, "errors": errors, "mode": mode},
     )
-    return {"published": len(published), "ebay_item_ids": published}
+    return {"published": len(published), "ebay_item_ids": published, "errors": errors, "mode": mode}
 
 
 @api_router.post("/products/{product_id}/publish", response_model=Listing)
@@ -406,13 +560,24 @@ async def publish_one(product_id: str):
     prod = await db.products.find_one({"id": product_id}, {"_id": 0})
     if not prod:
         raise HTTPException(404, "Product not found")
-    listing = await _publish_one(prod)
-    await log_event("publish", "success", f"Pubblicato su eBay: {prod['title']}", {"ebay_item_id": listing.ebay_item_id})
+    mode, settings = await _publish_context()
+    try:
+        listing = await _publish_one(prod, mode, settings)
+    except ebay.EbayError as exc:
+        await log_event("publish", "error", f"Errore pubblicazione {prod['sku']}: {exc}", {"mode": mode})
+        raise HTTPException(502, str(exc)) from exc
+    await log_event("publish", "success", f"Pubblicato su eBay: {prod['title']}", {"ebay_item_id": listing.ebay_item_id, "mode": mode})
     return listing
 
 
 @api_router.post("/products/{product_id}/unpublish")
 async def unpublish(product_id: str):
+    listing = await db.listings.find_one({"product_id": product_id}, {"_id": 0})
+    if listing and listing.get("mode") == "live" and listing.get("offer_id"):
+        try:
+            await ebay.withdraw(db, listing["offer_id"])
+        except ebay.EbayError as exc:
+            raise HTTPException(502, str(exc)) from exc
     await db.listings.update_one({"product_id": product_id}, {"$set": {"status": "ENDED", "last_synced_at": now_iso()}})
     await db.products.update_one({"id": product_id}, {"$set": {"published": False}})
     await log_event("publish", "info", "Inserzione terminata", {"product_id": product_id})
@@ -439,8 +604,45 @@ async def _sync_all_stock() -> dict:
             totals["rows"] += r["rows"]
         except Exception as exc:
             await log_event("stock_sync", "error", f"Errore sync {s['name']}: {exc}", {"source_id": s["id"]})
+    totals.update(await _sync_listings())
     await log_event("stock_sync", "success", "Sync stock completato", totals)
     return totals
+
+
+async def _sync_listings() -> dict:
+    """Align every non-ended listing with its product's current price/stock."""
+    live_items: List[dict] = []
+    mock_count = 0
+    async for lst in db.listings.find({"status": {"$ne": "ENDED"}}, {"_id": 0}):
+        prod = await db.products.find_one({"id": lst["product_id"]}, {"_id": 0})
+        if not prod:
+            continue
+        if lst.get("mode") == "live" and lst.get("offer_id"):
+            live_items.append({"listing_id": lst["id"], "sku": prod["sku"], "offer_id": lst["offer_id"],
+                               "quantity": prod["quantity"], "price": prod["price"]})
+            continue
+        await db.listings.update_one({"id": lst["id"]}, {"$set": {
+            "price": prod["price"], "quantity": prod["quantity"],
+            "status": _stock_status(prod["quantity"]), "last_synced_at": now_iso()}})
+        mock_count += 1
+    live_ok, live_err = 0, 0
+    if live_items:
+        try:
+            res = await ebay.update_price_quantity(db, live_items)
+            failed_skus = {r.get("sku") for r in res["responses"] if int(r.get("statusCode", 200)) >= 400}
+        except ebay.EbayError as exc:
+            failed_skus = {it["sku"] for it in live_items}
+            await log_event("stock_sync", "error", f"Errore aggiornamento eBay: {exc}")
+        for it in live_items:
+            ok = it["sku"] not in failed_skus
+            upd = {"last_synced_at": now_iso(), "error": None if ok else "Aggiornamento eBay fallito"}
+            if ok:
+                upd.update({"price": it["price"], "quantity": it["quantity"], "status": _stock_status(it["quantity"])})
+                live_ok += 1
+            else:
+                live_err += 1
+            await db.listings.update_one({"id": it["listing_id"]}, {"$set": upd})
+    return {"listings_mock": mock_count, "listings_live": live_ok, "listings_live_errors": live_err}
 
 
 @api_router.post("/sync/stock")
@@ -470,8 +672,57 @@ async def dashboard_stats():
         "sources": sources,
         "listings_active": listings_active,
         "last_sync_at": last_log.get("created_at") if last_log else None,
-        "mode": "MOCK",
+        "mode": (await publish_mode()).upper(),
     }
+
+
+# -- eBay OAuth & settings --
+@api_router.get("/ebay/status")
+async def ebay_status():
+    return {**(await ebay.status(db)), "settings": await get_ebay_settings(), "mode": await publish_mode()}
+
+
+@api_router.get("/ebay/connect")
+async def ebay_connect():
+    try:
+        return {"url": await ebay.build_connect_url(db)}
+    except ebay.EbayError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@api_router.get("/ebay/callback")
+async def ebay_callback(code: Optional[str] = None, state: Optional[str] = None, error: Optional[str] = None):
+    if error or not code or not state:
+        await log_event("publish", "error", "Collegamento eBay annullato o rifiutato")
+        return RedirectResponse("/ebay?status=denied")
+    try:
+        await ebay.handle_callback(db, code, state)
+    except ebay.EbayError as exc:
+        await log_event("publish", "error", f"Collegamento eBay fallito: {exc}")
+        return RedirectResponse("/ebay?status=error")
+    await log_event("publish", "success", "Account eBay collegato (Production)")
+    return RedirectResponse("/ebay?status=connected")
+
+
+@api_router.post("/ebay/disconnect")
+async def ebay_disconnect():
+    await ebay.disconnect(db)
+    await log_event("publish", "info", "Account eBay scollegato")
+    return {"ok": True}
+
+
+@api_router.post("/ebay/settings")
+async def ebay_save_settings(settings: EbaySettings):
+    await db.app_config.update_one({"key": "ebay_settings"}, {"$set": {"key": "ebay_settings", "value": settings.model_dump()}}, upsert=True)
+    return settings
+
+
+@api_router.get("/ebay/policies")
+async def ebay_policies():
+    try:
+        return await ebay.list_policies(db)
+    except ebay.EbayError as exc:
+        raise HTTPException(502, str(exc)) from exc
 
 
 # -- Cron endpoint --
@@ -518,6 +769,8 @@ app.add_middleware(
 @app.on_event("startup")
 async def on_startup():
     app.state.index_task = asyncio.create_task(ensure_indexes())
+    # backfill cost_price for products imported before pricing rules existed
+    await db.products.update_many({"cost_price": {"$exists": False}}, [{"$set": {"cost_price": "$price"}}])
 
 
 @app.on_event("shutdown")

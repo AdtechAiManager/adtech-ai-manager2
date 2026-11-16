@@ -1,5 +1,7 @@
+import { useEffect, useState } from "react";
 import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
-import { LayoutDashboard, Database, Package, ShoppingBag, ScrollText, Store, CircleDot } from "lucide-react";
+import { LayoutDashboard, Database, Package, ShoppingBag, ScrollText, Store, CircleDot, Plug } from "lucide-react";
+import { api } from "@/lib/api";
 
 const NAV = [
   { to: "/dashboard", label: "Dashboard", icon: LayoutDashboard, testId: "nav-dashboard" },
@@ -7,11 +9,25 @@ const NAV = [
   { to: "/catalog", label: "Catalogo", icon: Package, testId: "nav-catalog" },
   { to: "/listings", label: "Inserzioni eBay", icon: ShoppingBag, testId: "nav-listings" },
   { to: "/logs", label: "Log sync", icon: ScrollText, testId: "nav-logs" },
+  { to: "/ebay", label: "Collegamento eBay", icon: Plug, testId: "nav-ebay" },
 ];
+
+const ModeBadge = ({ live, testId }) => (
+  <span data-testid={testId} className={`inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider px-2.5 py-1 rounded-md border ${
+    live ? "bg-[#ECFDF5] text-[#047857] border-[#A7F3D0]" : "bg-[#FEF3C7] text-[#92400E] border-[#FDE68A]"
+  }`}>
+    <CircleDot className="w-3 h-3" /> {live ? "eBay LIVE" : "eBay MOCK"}
+  </span>
+);
 
 export default function AppShell() {
   const { pathname } = useLocation();
   const activeLabel = NAV.find((n) => pathname.startsWith(n.to))?.label ?? "Dashboard";
+  const [live, setLive] = useState(false);
+
+  useEffect(() => {
+    api.get("/ebay/status").then(({ data }) => setLive(data.mode === "live")).catch(() => setLive(false));
+  }, [pathname]);
 
   return (
     <div className="min-h-screen flex bg-[#F9FAFB]">
@@ -46,12 +62,9 @@ export default function AppShell() {
           ))}
         </nav>
         <div className="p-4 border-t border-[#E5E7EB]">
-          <div className="flex items-center gap-2 rounded-md bg-[#FEF3C7] px-3 py-2 text-xs text-[#92400E]">
-            <CircleDot className="w-3 h-3 animate-pulse" />
-            <span className="font-semibold">MODALITÀ MOCK</span>
-          </div>
+          <ModeBadge live={live} testId="sidebar-mode-badge" />
           <div className="mt-2 text-[11px] text-[#6B7280] leading-relaxed">
-            Le pubblicazioni su eBay sono simulate. Nessuna chiamata reale alle API eBay.
+            {live ? "Le pubblicazioni vanno online su eBay.it." : "Pubblicazioni simulate: collega eBay per andare live."}
           </div>
         </div>
       </aside>
@@ -69,9 +82,7 @@ export default function AppShell() {
             </div>
           </div>
           <div className="flex items-center gap-3">
-            <span data-testid="header-mock-badge" className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider px-2.5 py-1 rounded-md bg-[#FEF3C7] text-[#92400E] border border-[#FDE68A]">
-              <CircleDot className="w-3 h-3" /> eBay MOCK
-            </span>
+            <ModeBadge live={live} testId="header-mock-badge" />
           </div>
         </header>
         <div className="flex-1 p-6 md:p-8">

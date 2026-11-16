@@ -39,11 +39,13 @@ export default function Catalog() {
     setBusy(true);
     try {
       const { data } = await api.post("/products/bulk-publish", { product_ids: Array.from(selected) });
-      toast.success(`Pubblicati ${data.published} prodotti su eBay (MOCK)`);
+      const label = data.mode === "live" ? "eBay" : "eBay (MOCK)";
+      if (data.published) toast.success(`Pubblicati ${data.published} prodotti su ${label}`);
+      if (data.errors?.length) toast.error(`${data.errors.length} errori: ${data.errors[0].sku} — ${data.errors[0].error.slice(0, 160)}`);
       setSelected(new Set());
       load();
     } catch (e) {
-      toast.error("Errore pubblicazione");
+      toast.error(e?.response?.data?.detail || "Errore pubblicazione");
     } finally {
       setBusy(false);
     }
@@ -84,7 +86,7 @@ export default function Catalog() {
                   </th>
                   <th className="px-4 py-3 text-left font-semibold">Prodotto</th>
                   <th className="px-4 py-3 text-left font-semibold">SKU</th>
-                  <th className="px-4 py-3 text-right font-semibold">Prezzo</th>
+                  <th className="px-4 py-3 text-right font-semibold">Prezzo eBay</th>
                   <th className="px-4 py-3 text-right font-semibold">Stock</th>
                   <th className="px-4 py-3 text-left font-semibold">Stato eBay</th>
                 </tr>
@@ -105,7 +107,10 @@ export default function Catalog() {
                       </div>
                     </td>
                     <td className="px-4 py-3 font-mono text-xs text-[#6B7280]">{p.sku}</td>
-                    <td className="px-4 py-3 text-right font-semibold">€ {p.price.toFixed(2)}</td>
+                    <td className="px-4 py-3 text-right">
+                      <div data-testid={`cat-price-${p.id}`} className="font-semibold">€ {p.price.toFixed(2)}</div>
+                      {p.cost_price !== p.price && <div className="text-[11px] text-[#6B7280]">costo € {(p.cost_price ?? 0).toFixed(2)}</div>}
+                    </td>
                     <td className="px-4 py-3 text-right">
                       <span className={p.quantity === 0 ? "text-[#EF4444] font-semibold" : "font-semibold"}>{p.quantity}</span>
                     </td>
