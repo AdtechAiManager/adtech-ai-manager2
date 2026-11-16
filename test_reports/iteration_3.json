@@ -1,0 +1,36 @@
+{
+  "summary": "Iteration 3: tested the admin login (login, me, refresh, logout, change password, brute-force lockout), that data routes reject requests without login, the public routes, the live eBay Taxonomy endpoints (category search and aspects), and per-source aspect mapping through to the imported products. On the frontend: login/logout and route guard, the change-password dialog, the aspects section on the Mapping page, and regression of every page, upload and the pricing dialog. Backend: 52/52 pytest pass (the iteration-2 suite needed updates for login and the now-configured eBay credentials). Frontend: every requested flow passed. One security problem: the brute-force lockout can be bypassed by sending a fake X-Forwarded-For header.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "POST /api/auth/login", "issue": "Brute-force lockout can be bypassed. The identifier uses the FIRST X-Forwarded-For value, and the client controls that value. Reproduced: 6 wrong attempts for the same fake email, each with a different X-Forwarded-For (10.0.0.1..6), all returned 401 and never 429. Fix: use the last X-Forwarded-For entry (the one the ingress adds) or the real client IP, and/or also count failures per email."},
+      {"endpoint": "POST /api/auth/change-password", "issue": "Existing access and refresh tokens stay valid after a password change, so an old session keeps working for up to 7 days. Consider adding a token_version/pwd_changed_at claim."},
+      {"endpoint": "CORS", "issue": "CORS_ORIGINS='*' with allow_credentials=True. Starlette echoes back the request's Origin when cookies are sent. Use the explicit frontend origin, as the auth playbook says. Not exploitable for state changes thanks to SameSite, but it doesn't follow the playbook."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": ["/app/backend/tests/test_auth_aspects.py", "/app/backend/tests/test_upload_pricing_ebay.py", "/app/test_reports/pytest/pytest_iter3.xml"],
+  "action_items": [
+    "Fix the brute-force bypass: derive the IP from the trusted proxy hop (the last X-Forwarded-For entry) instead of the client-controlled first entry, or add a per-email counter",
+    "Optional: invalidate existing tokens on password change; set CORS_ORIGINS to the explicit frontend origin"
+  ],
+  "critical_code_review_comments": [
+    "auth.py login: ip = x-forwarded-for.split(',')[0] trusts client input, which is the brute-force bypass above",
+    "server.py is 842 lines (over 700); split routers (sources/products/ebay/cron) into modules",
+    "AspectsSection: values typed for SELECTION_ONLY aspects are not checked against aspect.values, so a free-text value can be rejected by eBay at publish time",
+    "Saving aspects does not re-apply them to existing products; the user must re-import (the toast says so). Consider auto-reapplying, like set_pricing does",
+    "Cookies set by the backend are SameSite=lax (checked on localhost); the preview ingress rewrites them to SameSite=None; Partitioned. That is the environment, not an app bug"
+  ],
+  "updated_files": ["/app/backend/tests/test_auth_aspects.py (new)", "/app/backend/tests/test_upload_pricing_ebay.py (session now logs in; eBay status/connect tests updated for configured credentials)"],
+  "success_rate": {"backend": "100% (52/52); 1 security weakness found by a manual check", "frontend": "100%"},
+  "test_credentials": "Admin all_business_12@outlook.it / ePzAJuRc4zsz3aM_ (from /app/memory/test_credentials.md). Password was changed during the test and changed back; login with the original password verified afterwards.",
+  "seed_data_creation": "Only TEST_ sources (TEST_Aspects, TEST_UI_Aspects, TEST_UI_Upload and the iteration-2 TEST_ sources), all deleted by id. 'Demo Fornitore' was not touched. Login attempts were made only with fake TEST_*@example.com emails, which left a few login_attempts records.",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Run the full suite serially with: REACT_APP_BACKEND_URL=... pytest backend/tests/ -n 0 (the test_upload_pricing_ebay module shares module fixtures across classes, so loadscope xdist splits it and the pricing tests fail spuriously). eBay credentials are configured but no seller is connected (mode mock). Do not click 'Collega account eBay'. The taxonomy endpoints call live eBay.it, and category 257989 has Marca and Prodotto as required aspects.",
+  "rca of the issue": "Brute-force bypass: in auth.py login(), identifier = f'{first XFF entry}:{email}'. The client sets the first entry, so each spoofed value starts a fresh counter. Repro: curl the login 6 times with -H 'X-Forwarded-For: 10.0.0.N' and a fake email; every response is 401. Mitigation: use the right-most trusted entry, or key lockout on email only (in addition to ip+email)."
+}

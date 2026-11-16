@@ -11,15 +11,18 @@ MAPPING = {"sku": "sku", "title": "name", "price": "price", "quantity": "stock",
 
 @pytest.fixture(scope="module")
 def s():
-    return requests.Session()
+    sess = requests.Session()
+    # iteration 3: all data routes require admin login
+    sess.post(f"{BASE_URL}/api/auth/login", json={"email": "all_business_12@outlook.it", "password": "ePzAJuRc4zsz3aM_"})
+    return sess
 
 
 @pytest.fixture(scope="module")
-def created():
+def created(s):
     ids = []
     yield ids
     for sid in ids:
-        requests.delete(f"{BASE_URL}/api/csv-sources/{sid}")
+        s.delete(f"{BASE_URL}/api/csv-sources/{sid}")
 
 
 @pytest.fixture(scope="module")
@@ -173,13 +176,15 @@ class TestPublishSync:
 class TestEbay:
     def test_status(self, s):
         d = s.get(f"{BASE_URL}/api/ebay/status").json()
-        assert d["configured"] is False and d["connected"] is False and d["mode"] == "mock"
+        # iteration 3: Production credentials configured, no seller connected -> still mock
+        assert d["configured"] is True and d["connected"] is False and d["mode"] == "mock"
         assert "merchant_location_key" in d["settings"]
 
-    def test_connect_400(self, s):
+    def test_connect_url(self, s):
+        # credentials configured -> returns consent URL (do not follow it)
         r = s.get(f"{BASE_URL}/api/ebay/connect")
-        assert r.status_code == 400
-        assert "Credenziali eBay non configurate" in r.json()["detail"]
+        assert r.status_code == 200
+        assert r.json()["url"].startswith("https://auth.ebay.com")
 
     def test_callback_redirect(self, s):
         r = s.get(f"{BASE_URL}/api/ebay/callback", allow_redirects=False)

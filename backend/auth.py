@@ -95,21 +95,25 @@ def build_auth(db):
     @router.post("/login")
     async def login(body: LoginIn, request: Request, response: Response):
         email = body.email.strip().lower()
-        ip = request.headers.get("x-forwarded-for", request.client.host if request.client else "?").split(",")[0].strip()
-        identifier = f"{ip}:{email}"
+        # last hop is appended by our ingress; earlier entries are client-controlled
+        xff = request.headers.get("x-forwarded-for", "")
+        ip = xff.split(",")[-1].strip() if xff else (request.client.host if request.client else "?")
+        limits = {f"{ip}:{email}": MAX_ATTEMPTS, f"email:{email}": MAX_ATTEMPTS * 4}
         now = datetime.now(timezone.utc)
-        attempt = await db.login_attempts.find_one({"identifier": identifier})
-        if attempt and attempt.get("locked_until") and datetime.fromisoformat(attempt["locked_until"]) > now:
-            raise HTTPException(429, "Troppi tentativi. Riprova tra 15 minuti.")
+        attempts = {a["identifier"]: a async for a in db.login_attempts.find({"identifier": {"$in": list(limits)}})}
+        for a in attempts.values():
+            if a.get("locked_until") and datetime.fromisoformat(a["locked_until"]) > now:
+                raise HTTPException(429, "Troppi tentativi. Riprova tra 15 minuti.")
         user = await db.users.find_one({"email": email})
         if not user or not verify_password(body.password, user["password_hash"]):
-            count = (attempt or {}).get("count", 0) + 1
-            upd = {"identifier": identifier, "count": count}
-            if count >= MAX_ATTEMPTS:
-                upd = {"identifier": identifier, "count": 0, "locked_until": (now + timedelta(minutes=LOCKOUT_MINUTES)).isoformat()}
-            await db.login_attempts.update_one({"identifier": identifier}, {"$set": upd}, upsert=True)
+            for identifier, limit in limits.items():
+                count = attempts.get(identifier, {}).get("count", 0) + 1
+                upd = {"identifier": identifier, "count": count}
+                if count >= limit:
+                    upd = {"identifier": identifier, "count": 0, "locked_until": (now + timedelta(minutes=LOCKOUT_MINUTES)).isoformat()}
+                await db.login_attempts.update_one({"identifier": identifier}, {"$set": upd}, upsert=True)
             raise HTTPException(401, "Email o password non corretti")
-        await db.login_attempts.delete_one({"identifier": identifier})
+        await db.login_attempts.delete_many({"identifier": {"$in": list(limits)}})
         _set_cookies(response, email)
         return _public_user(user)
 
