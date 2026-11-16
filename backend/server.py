@@ -587,6 +587,9 @@ async def _publish_one(product: dict, mode: str, settings: dict) -> Listing:
         "last_synced_at": now_iso(),
     }
     if mode == "live":
+        img = product.get("image", "")
+        if not img.startswith("https://") or img in MOCK_IMAGES:
+            raise ebay.EbayError("Manca una foto reale del prodotto: in Mapping associa la colonna immagine del CSV (link https).")
         prev_offer = existing.get("offer_id") if existing and existing.get("mode") == "live" else None
         res = await ebay.publish(db, product, settings, prev_offer)
         base["offer_id"] = res["offer_id"]
@@ -864,6 +867,39 @@ async def ebay_policies():
         return await ebay.list_policies(db)
     except ebay.EbayError as exc:
         raise HTTPException(502, str(exc)) from exc
+
+
+@api_router.post("/ebay/policies/opt-in")
+async def ebay_policies_opt_in():
+    try:
+        await ebay.opt_in_business_policies(db)
+    except ebay.EbayError as exc:
+        await log_event("publish", "error", f"Attivazione policy aziendali fallita: {exc}", {"mode": "live"})
+        raise HTTPException(502, str(exc)) from exc
+    await log_event("publish", "success", "Richiesta attivazione policy aziendali inviata a eBay")
+    return {"ok": True}
+
+
+class LocationIn(BaseModel):
+    key: str = Field(pattern=r"^[A-Za-z0-9_-]{1,36}$")
+    name: str = Field(min_length=1, max_length=100)
+    addressLine1: str = Field(min_length=3, max_length=128)
+    city: str = Field(min_length=2, max_length=64)
+    postalCode: str = Field(pattern=r"^\d{5}$")
+    stateOrProvince: str = Field(pattern=r"^[A-Za-z]{2}$")
+
+
+@api_router.post("/ebay/locations")
+async def ebay_create_location(body: LocationIn):
+    address = {"addressLine1": body.addressLine1, "city": body.city, "postalCode": body.postalCode,
+               "stateOrProvince": body.stateOrProvince.upper()}
+    try:
+        await ebay.create_location(db, body.key, body.name, address)
+    except ebay.EbayError as exc:
+        await log_event("publish", "error", f"Creazione magazzino fallita: {exc}", {"mode": "live"})
+        raise HTTPException(502, str(exc)) from exc
+    await log_event("publish", "success", f"Magazzino creato su eBay: {body.key}")
+    return {"ok": True, "key": body.key}
 
 
 @api_router.get("/ebay/categories/suggest")

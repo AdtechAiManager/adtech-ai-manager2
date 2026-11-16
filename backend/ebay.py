@@ -169,14 +169,39 @@ def _readable_error(r: httpx.Response) -> str:
 
 
 async def list_policies(db) -> dict:
-    out = {}
+    """Each section loads independently so one eBay refusal doesn't hide the rest."""
+    out: dict = {"errors": {}}
     for kind, key in (("payment_policy", "paymentPolicies"), ("fulfillment_policy", "fulfillmentPolicies"), ("return_policy", "returnPolicies")):
-        data = await api(db, "GET", f"{ACCOUNT_API}/{kind}?marketplace_id={MARKETPLACE}")
         id_key = {"payment_policy": "paymentPolicyId", "fulfillment_policy": "fulfillmentPolicyId", "return_policy": "returnPolicyId"}[kind]
-        out[kind] = [{"id": p[id_key], "name": p.get("name", p[id_key])} for p in data.get(key, [])]
-    locs = await api(db, "GET", f"{INVENTORY_API}/location?limit=100")
-    out["locations"] = [{"id": loc["merchantLocationKey"], "name": loc.get("name") or loc["merchantLocationKey"]} for loc in locs.get("locations", [])]
+        try:
+            data = await api(db, "GET", f"{ACCOUNT_API}/{kind}?marketplace_id={MARKETPLACE}")
+            out[kind] = [{"id": p[id_key], "name": p.get("name", p[id_key])} for p in data.get(key, [])]
+        except EbayError as exc:
+            out[kind] = []
+            out["errors"][kind] = str(exc)
+    try:
+        locs = await api(db, "GET", f"{INVENTORY_API}/location?limit=100")
+        out["locations"] = [{"id": loc["merchantLocationKey"], "name": loc.get("name") or loc["merchantLocationKey"]} for loc in locs.get("locations", [])]
+    except EbayError as exc:
+        out["locations"] = []
+        out["errors"]["locations"] = str(exc)
+    # 20403 = seller not opted in to Business Policies
+    out["needs_policy_opt_in"] = any("20403" in e or "not eligible for Business Policy" in e for e in out["errors"].values())
     return out
+
+
+async def opt_in_business_policies(db) -> None:
+    await api(db, "POST", f"{ACCOUNT_API}/program/opt_in", {"programType": "SELLING_POLICY_MANAGEMENT"})
+
+
+async def create_location(db, key: str, name: str, address: dict) -> None:
+    body = {
+        "location": {"address": {**address, "country": "IT"}},
+        "locationTypes": ["WAREHOUSE"],
+        "name": name,
+        "merchantLocationStatus": "ENABLED",
+    }
+    await api(db, "POST", f"{INVENTORY_API}/location/{key}", body)
 
 
 def _inventory_item(product: dict, condition: str) -> dict:

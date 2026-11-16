@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { api, API } from "@/lib/api";
+import { api, API, formatApiError } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -9,6 +9,7 @@ import { Plug, Unplug, CheckCircle2, AlertTriangle, RefreshCw, Save, Copy } from
 import { toast } from "sonner";
 import { ReadinessChecklist } from "@/components/ReadinessChecklist";
 import { AlertsCard } from "@/components/AlertsCard";
+import { CreateLocationDialog } from "@/components/CreateLocationDialog";
 
 const FIELDS = [
   { key: "merchant_location_key", label: "Magazzino (location)", list: "locations" },
@@ -81,6 +82,8 @@ export default function EbaySettings() {
   const [policies, setPolicies] = useState({});
   const [loadingPol, setLoadingPol] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
+  const [locOpen, setLocOpen] = useState(false);
+  const [optingIn, setOptingIn] = useState(false);
   const callbackUrl = `${API}/ebay/callback`;
 
   const load = async () => {
@@ -121,12 +124,31 @@ export default function EbaySettings() {
     try {
       const { data } = await api.get("/ebay/policies");
       setPolicies(data);
-      toast.success("Policy caricate da eBay");
+      const errs = Object.keys(data.errors || {}).length;
+      if (errs) toast.warning("Alcuni dati non sono stati caricati da eBay: vedi i messaggi sotto");
+      else toast.success("Policy caricate da eBay");
     } catch (e) {
       toast.error(e?.response?.data?.detail || "Errore caricamento policy");
     } finally {
       setLoadingPol(false);
     }
+  };
+
+  const optIn = async () => {
+    setOptingIn(true);
+    try {
+      await api.post("/ebay/policies/opt-in");
+      toast.success("Richiesta inviata. eBay può impiegare fino a qualche ora ad attivarle: poi crea le policy su eBay e ricarica.");
+    } catch (e) {
+      toast.error(formatApiError(e, "Attivazione non riuscita"));
+    } finally {
+      setOptingIn(false);
+    }
+  };
+
+  const onLocationCreated = (key) => {
+    setSettings((s) => ({ ...s, merchant_location_key: key }));
+    loadPolicies();
   };
 
   const save = async () => {
@@ -180,6 +202,23 @@ export default function EbaySettings() {
             {FIELDS.map((f) => (
               <PolicySelect key={f.key} field={f} options={policies[f.list]} value={settings[f.key]} onChange={(v) => setSettings({ ...settings, [f.key]: v })} />
             ))}
+            {policies.errors && Object.keys(policies.errors).length > 0 && (
+              <div data-testid="ebay-policy-errors" className="rounded-md border border-[#FECACA] bg-[#FEF2F2] p-3 text-xs text-[#991B1B] space-y-1">
+                {Object.entries(policies.errors).map(([k, v]) => <div key={k}><span className="font-semibold">{k}:</span> {v}</div>)}
+              </div>
+            )}
+            {policies.needs_policy_opt_in && (
+              <Button data-testid="ebay-opt-in" variant="outline" onClick={optIn} disabled={optingIn} className="w-full">
+                Attiva le policy aziendali su eBay
+              </Button>
+            )}
+            {status?.connected && policies.locations && policies.locations.length === 0 && (
+              <div className="rounded-md bg-[#FFFBEB] border border-[#FDE68A] p-3 text-xs text-[#92400E] flex items-center justify-between gap-3">
+                <span>Nessun magazzino su eBay: serve per pubblicare.</span>
+                <Button data-testid="ebay-create-location" size="sm" variant="outline" onClick={() => setLocOpen(true)}>Crea magazzino</Button>
+              </div>
+            )}
+            <CreateLocationDialog open={locOpen} onOpenChange={setLocOpen} onCreated={onLocationCreated} />
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <Label>Categoria eBay predefinita (ID)</Label>
