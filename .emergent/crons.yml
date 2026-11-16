@@ -1,0 +1,8 @@
+crons:
+  - name: hourly-stock-sync
+    description: "Hourly sync of supplier CSV stock data to eBay mock listings and catalog"
+    cron: "0 * * * *"
+    endpoint: "{{BASE_URL}}/api/cron/sync-stock"
+    method: POST
+    # Cron endpoints must ack 2xx immediately; enqueue/background the actual work.
+    enabled: true

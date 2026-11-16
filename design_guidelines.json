@@ -1,0 +1,120 @@
+{
+  "theme": "light",
+  "archetype": "Soft Utility",
+  "typography": {
+    "headings": {
+      "font": "Work Sans",
+      "classes": "font-sans font-semibold tracking-tight"
+    },
+    "body": {
+      "font": "IBM Plex Sans",
+      "classes": "font-sans leading-relaxed"
+    },
+    "scales": {
+      "h1": "text-4xl sm:text-5xl lg:text-6xl",
+      "h2": "text-2xl sm:text-3xl lg:text-4xl",
+      "h3": "text-xl sm:text-2xl",
+      "body": "text-base",
+      "small": "text-sm",
+      "overline": "text-xs font-bold uppercase tracking-[0.2em]"
+    },
+    "guidelines": "Do not default to generic fonts like Inter for headings. Use Work Sans for clear, readable headings with character, and IBM Plex Sans for dense data and body."
+  },
+  "colors": {
+    "background": "#F9FAFB",
+    "foreground": "#111827",
+    "primary": "#0053A0",
+    "secondary": "#F3F4F6",
+    "accent": "#F5AF02",
+    "destructive": "#EF4444",
+    "success": "#10B981",
+    "warning": "#F59E0B",
+    "card": "#FFFFFF",
+    "border": "#E5E7EB",
+    "muted": "#6B7280",
+    "guidelines": "Use 'Soft Utility' with high-contrast text. Tinted greys only. Primary color (#0053A0 - a variation of eBay blue) should be used selectively for primary actions. Highlight eBay MOCKED connection using a warning color/badge."
+  },
+  "visual_enhancers": {
+    "borders": "1px solid var(--border) with subtle radii (rounded-lg).",
+    "shadows": "shadow-sm for static cards, shadow-md on hover. No heavy dropshadows.",
+    "surfaces": "Neumorphism mix: flat solid backgrounds for data cards, 1px subtle border, sharp inner contrasts. Use Glassmorphism (backdrop-blur-xl bg-white/70) only for sticky headers, never if content needs to be readable under it.",
+    "radii": "rounded-md for buttons and inputs, rounded-lg or rounded-xl for main cards."
+  },
+  "layouts": {
+    "spacing": "Generous Spacing Philosophy. Use p-6, p-8, p-12. Containers with borders must have internal padding.",
+    "grid": "High Density Grid (Mode B) for dashboard: grid-cols-1 md:grid-cols-3 lg:grid-cols-4 with gap-4 or gap-6. Stretch children (h-full).",
+    "alignment": "Left-align dense content and forms. Optical alignment over geometrical."
+  },
+  "components_to_build": [
+    {
+      "name": "Integration Status Dashboard",
+      "description": "Top-level overview answering 'Is data flowing?'. Bento Grid layout with KPIs (Total Products, Active Listings, Sync Status, Out of Stock). Includes a badge for 'eBay Connection: MOCKED MODE'."
+    },
+    {
+      "name": "CSV Configuration & Mapping UI",
+      "description": "Progressive disclosure flow. Step 1: Input remote CSV URL. Step 2: Visual mapping UI with two columns (Left: CSV fields, Right: Dropdowns to select target eBay fields like SKU, Price, Title). Provide side-by-side data preview."
+    },
+    {
+      "name": "Product Catalog & Selection View",
+      "description": "Dense data table displaying imported CSV products. Columns: Checkbox, Thumbnail, SKU, Title, Stock Quantity, Price, eBay Sync Status. Bulk action row at the bottom/top for 'Publish Selected to eBay'."
+    },
+    {
+      "name": "Sync Logs Panel",
+      "description": "Scrollable list of recent sync activities, displaying timestamps, success/failure dots, and error snippets."
+    }
+  ],
+  "motion": {
+    "interactions": "Hover states must darken/lighten and apply -translate-y-[1px] for buttons/cards.",
+    "transitions": "Use specific properties (e.g. transition: transform 0.2s ease, opacity 0.2s). NO 'transition: all'."
+  },
+  "accessibility": {
+    "contrast": "Ensure min 4.5:1 ratio for standard text.",
+    "focus": "focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2",
+    "testing": "All interactive elements MUST have data-testid attributes."
+  },
+  "icons": {
+    "library": "lucide-react",
+    "instructions": "Use lucide-react (already installed). DO NOT use emojis as icons."
+  },
+  "media": {
+    "images_to_use": [
+      {
+        "url": "https://images.unsplash.com/photo-1611930021592-a8cfd5319ceb?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjA3MDB8MHwxfHNlYXJjaHwzfHxtaW5pbWFsaXN0JTIwcHJvZHVjdCUyMHBob3RvZ3JhcGh5fGVufDB8fHx8MTc5NDg0NjAwMnww&ixlib=rb-4.1.0&q=85",
+        "description": "Mock product image 1 (Oil bottle)"
+      },
+      {
+        "url": "https://images.unsplash.com/photo-1611930021698-a55ec4d5fe6e?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjA3MDB8MHwxfHNlYXJjaHw0fHxtaW5pbWFsaXN0JTIwcHJvZHVjdCUyMHBob3RvZ3JhcGh5fGVufDB8fHx8MTc5NDg0NjAwMnww&ixlib=rb-4.1.0&q=85",
+        "description": "Mock product image 2 (Labeled bottle)"
+      },
+      {
+        "url": "https://images.pexels.com/photos/8015807/pexels-photo-8015807.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940",
+        "description": "Mock product image 3 (Plastic bottles)"
+      }
+    ],
+    "guidelines": "Use these images for mock data in the Product Catalog Table."
+  },
+  "instructions_to_main_agent": [
+    "Develop the app using React (JS, not TSX) and Tailwind CSS.",
+    "Use Shadcn UI components for Tables, Buttons, Inputs, Selects, and Dialogs. Adapt Shadcn styling to match the High Density Grid and Soft Utility archetype.",
+    "Implement the 'MOCKED' mode functionality visually for the eBay connection. Highlight that the API is not real using a prominent badge or banner.",
+    "Mock the CSV parsing and data state using standard React hooks. Allow the user to simulate fetching a remote CSV URL.",
+    "The data mapping UI should intuitively list CSV fields and allow mapping them to fixed eBay properties (Title, SKU, Price, QTY).",
+    "Ensure 'sonner' is used for toast notifications, e.g., for successful syncs or failed connections.",
+    "Use Lucide-react for all iconography."
+  ],
+  "UNIVERSAL_GUIDELINES_FOR_MAIN_AGENT": [
+    "Do NOT use generic centered layouts. Add `.App { text-align: left; }` or remove `.App-header` centering in App.css.",
+    "Create depth through layered design elements with z-index hierarchy and subtle shadows.",
+    "Do NOT apply universal transitions (`transition: all`). Target specific properties like opacity, background-color, transform.",
+    "Do NOT use complete transparent backgrounds for headers, overlays, or any surface that has content under it.",
+    "Use modern button styles like pill-shaped or rounded-md with distinct interaction animations.",
+    "NEVER use emoji characters for icons.",
+    "All interactive elements MUST include a data-testid attribute.",
+    "Use 2-3x more spacing than feels comfortable (e.g., p-6 or p-8 inside cards). Cramped designs look cheap.",
+    "Every interaction needs micro-animations - hover states, transitions, selection states.",
+    "Avoid using Shadcn `Card` everywhere if flat dense rectangles work better. Go cardless or rectangular for the dashboard items."
+  ],
+  "3d_libraries": {
+    "instructions": "No 3D libraries required for this data-heavy B2B dashboard context."
+  }
+}

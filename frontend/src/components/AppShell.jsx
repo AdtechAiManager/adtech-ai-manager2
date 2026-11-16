@@ -1,0 +1,83 @@
+import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
+import { LayoutDashboard, Database, Package, ShoppingBag, ScrollText, Store, CircleDot } from "lucide-react";
+
+const NAV = [
+  { to: "/dashboard", label: "Dashboard", icon: LayoutDashboard, testId: "nav-dashboard" },
+  { to: "/sources", label: "Fonti CSV", icon: Database, testId: "nav-sources" },
+  { to: "/catalog", label: "Catalogo", icon: Package, testId: "nav-catalog" },
+  { to: "/listings", label: "Inserzioni eBay", icon: ShoppingBag, testId: "nav-listings" },
+  { to: "/logs", label: "Log sync", icon: ScrollText, testId: "nav-logs" },
+];
+
+export default function AppShell() {
+  const { pathname } = useLocation();
+  const activeLabel = NAV.find((n) => pathname.startsWith(n.to))?.label ?? "Dashboard";
+
+  return (
+    <div className="min-h-screen flex bg-[#F9FAFB]">
+      {/* Sidebar */}
+      <aside className="w-64 shrink-0 border-r border-[#E5E7EB] bg-white hidden md:flex md:flex-col">
+        <div className="h-16 flex items-center gap-2 px-6 border-b border-[#E5E7EB]">
+          <div className="w-8 h-8 rounded-md bg-[#0053A0] flex items-center justify-center">
+            <Store className="w-4 h-4 text-white" />
+          </div>
+          <div>
+            <div className="font-heading font-semibold text-sm tracking-tight">eBay Sync</div>
+            <div className="text-[11px] text-[#6B7280] -mt-0.5">CSV → Marketplace</div>
+          </div>
+        </div>
+        <nav className="flex-1 p-3 space-y-1">
+          {NAV.map((item) => (
+            <NavLink
+              key={item.to}
+              to={item.to}
+              data-testid={item.testId}
+              className={({ isActive }) =>
+                `flex items-center gap-3 px-3 py-2 rounded-md text-sm transition-colors ${
+                  isActive
+                    ? "bg-[#EEF2F7] text-[#0053A0] font-semibold"
+                    : "text-[#374151] hover:bg-[#F3F4F6]"
+                }`
+              }
+            >
+              <item.icon className="w-4 h-4" />
+              {item.label}
+            </NavLink>
+          ))}
+        </nav>
+        <div className="p-4 border-t border-[#E5E7EB]">
+          <div className="flex items-center gap-2 rounded-md bg-[#FEF3C7] px-3 py-2 text-xs text-[#92400E]">
+            <CircleDot className="w-3 h-3 animate-pulse" />
+            <span className="font-semibold">MODALITÀ MOCK</span>
+          </div>
+          <div className="mt-2 text-[11px] text-[#6B7280] leading-relaxed">
+            Le pubblicazioni su eBay sono simulate. Nessuna chiamata reale alle API eBay.
+          </div>
+        </div>
+      </aside>
+
+      {/* Main */}
+      <main className="flex-1 flex flex-col min-w-0">
+        <header className="h-16 bg-white border-b border-[#E5E7EB] flex items-center justify-between px-8 sticky top-0 z-30">
+          <div className="flex items-center gap-3">
+            <Link to="/dashboard" className="md:hidden">
+              <Store className="w-5 h-5 text-[#0053A0]" />
+            </Link>
+            <div>
+              <div className="text-[11px] uppercase tracking-[0.2em] text-[#6B7280] font-semibold">Pannello</div>
+              <h1 className="font-heading font-semibold text-lg tracking-tight">{activeLabel}</h1>
+            </div>
+          </div>
+          <div className="flex items-center gap-3">
+            <span data-testid="header-mock-badge" className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider px-2.5 py-1 rounded-md bg-[#FEF3C7] text-[#92400E] border border-[#FDE68A]">
+              <CircleDot className="w-3 h-3" /> eBay MOCK
+            </span>
+          </div>
+        </header>
+        <div className="flex-1 p-6 md:p-8">
+          <Outlet />
+        </div>
+      </main>
+    </div>
+  );
+}
