@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from "@/components/ui/select";
 import { ArrowLeft, Save, Eye, Wand2 } from "lucide-react";
 import { toast } from "sonner";
+import { AspectsSection } from "@/components/AspectsSection";
 
 const FIELDS = [
   { key: "sku", label: "SKU", required: true, hint: "Codice univoco prodotto" },
@@ -44,6 +45,7 @@ export default function Mapping() {
   const [preview, setPreview] = useState({ headers: [], rows: [], total_rows: 0 });
   const [mapping, setMapping] = useState({});
   const [loading, setLoading] = useState(true);
+  const [source, setSource] = useState(null);
 
   const load = async () => {
     setLoading(true);
@@ -53,6 +55,7 @@ export default function Mapping() {
         api.get("/csv-sources").then((r) => r.data.find((x) => x.id === id)),
       ]);
       setPreview(p.data);
+      setSource(src || null);
       const existing = src?.mapping || {};
       const hasAny = Object.values(existing).some((v) => v);
       setMapping(hasAny ? existing : autoDetect(p.data.headers));
@@ -170,6 +173,7 @@ export default function Mapping() {
           </div>
         </div>
       )}
+      {!loading && source && <AspectsSection key={source.id} source={source} headers={preview.headers} />}
     </div>
   );
 }

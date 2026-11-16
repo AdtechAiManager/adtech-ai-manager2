@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
-import { LayoutDashboard, Database, Package, ShoppingBag, ScrollText, Store, CircleDot, Plug } from "lucide-react";
+import { LayoutDashboard, Database, Package, ShoppingBag, ScrollText, Store, CircleDot, Plug, LogOut, KeyRound } from "lucide-react";
 import { api } from "@/lib/api";
+import { useAuth } from "@/lib/auth";
+import { ChangePasswordDialog } from "@/components/ChangePasswordDialog";
 
 const NAV = [
   { to: "/dashboard", label: "Dashboard", icon: LayoutDashboard, testId: "nav-dashboard" },
@@ -24,6 +26,8 @@ export default function AppShell() {
   const { pathname } = useLocation();
   const activeLabel = NAV.find((n) => pathname.startsWith(n.to))?.label ?? "Dashboard";
   const [live, setLive] = useState(false);
+  const [pwOpen, setPwOpen] = useState(false);
+  const { user, logout } = useAuth();
 
   useEffect(() => {
     api.get("/ebay/status").then(({ data }) => setLive(data.mode === "live")).catch(() => setLive(false));
@@ -66,6 +70,18 @@ export default function AppShell() {
           <div className="mt-2 text-[11px] text-[#6B7280] leading-relaxed">
             {live ? "Le pubblicazioni vanno online su eBay.it." : "Pubblicazioni simulate: collega eBay per andare live."}
           </div>
+          <div className="mt-4 pt-4 border-t border-[#E5E7EB]">
+            <div data-testid="sidebar-user-email" className="text-xs font-semibold text-[#374151] truncate">{user?.email}</div>
+            <div className="flex gap-1 mt-2">
+              <button data-testid="open-change-password" onClick={() => setPwOpen(true)} className="flex-1 inline-flex items-center justify-center gap-1 text-xs py-1.5 rounded-md hover:bg-[#F3F4F6] transition-colors text-[#374151]">
+                <KeyRound className="w-3 h-3" /> Password
+              </button>
+              <button data-testid="logout-btn" onClick={logout} className="flex-1 inline-flex items-center justify-center gap-1 text-xs py-1.5 rounded-md hover:bg-[#FEF2F2] hover:text-[#B91C1C] transition-colors text-[#374151]">
+                <LogOut className="w-3 h-3" /> Esci
+              </button>
+            </div>
+          </div>
+          <ChangePasswordDialog open={pwOpen} onOpenChange={setPwOpen} />
         </div>
       </aside>
 
@@ -83,6 +99,9 @@ export default function AppShell() {
           </div>
           <div className="flex items-center gap-3">
             <ModeBadge live={live} testId="header-mock-badge" />
+            <button data-testid="header-logout-btn" onClick={logout} className="md:hidden p-2 rounded-md hover:bg-[#F3F4F6]" aria-label="Esci">
+              <LogOut className="w-4 h-4" />
+            </button>
           </div>
         </header>
         <div className="flex-1 p-6 md:p-8">

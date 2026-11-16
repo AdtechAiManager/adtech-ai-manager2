@@ -14,6 +14,8 @@ AUTH_URL = "https://auth.ebay.com/oauth2/authorize"
 TOKEN_URL = "https://api.ebay.com/identity/v1/oauth2/token"
 INVENTORY_API = "https://api.ebay.com/sell/inventory/v1"
 ACCOUNT_API = "https://api.ebay.com/sell/account/v1"
+TAXONOMY_API = "https://api.ebay.com/commerce/taxonomy/v1"
+APP_SCOPE = "https://api.ebay.com/oauth/api_scope"
 SCOPES = [
     "https://api.ebay.com/oauth/api_scope/sell.inventory",
     "https://api.ebay.com/oauth/api_scope/sell.account",
@@ -168,6 +170,8 @@ def _inventory_item(product: dict, condition: str) -> dict:
     product_block = {"title": product["title"][:80], "description": product.get("description") or product["title"]}
     if product.get("image", "").startswith("https://"):
         product_block["imageUrls"] = [product["image"]]
+    if product.get("aspects"):
+        product_block["aspects"] = product["aspects"]
     return {
         "availability": {"shipToLocationAvailability": {"quantity": product["quantity"]}},
         "condition": condition,
@@ -179,7 +183,7 @@ async def publish(db, product: dict, settings: dict, existing_offer_id: Optional
     """Create/replace inventory item, create offer (if new), publish. Returns offer_id + listing_id."""
     sku = product["sku"]
     await api(db, "PUT", f"{INVENTORY_API}/inventory_item/{sku}", _inventory_item(product, settings.get("condition") or "NEW"))
-    category_id = product.get("category") if str(product.get("category", "")).isdigit() else settings["category_id"]
+    category_id = product.get("category") if str(product.get("category", "")).isdigit() else (product.get("ebay_category_id") or settings["category_id"])
     offer = {
         "sku": sku,
         "marketplaceId": MARKETPLACE,
@@ -227,3 +231,61 @@ async def update_price_quantity(db, items: list[dict]) -> dict:
 
 async def withdraw(db, offer_id: str) -> None:
     await api(db, "POST", f"{INVENTORY_API}/offer/{offer_id}/withdraw")
+
+
+_app_token_cache: dict = {}
+
+
+async def _app_token() -> str:
+    """Application token (client credentials) for public Taxonomy calls; no seller consent needed."""
+    if not is_configured():
+        raise EbayError("Credenziali eBay non configurate")
+    if _app_token_cache.get("exp", 0) > time.time() + 60:
+        return _app_token_cache["token"]
+    data = await _token_request({"grant_type": "client_credentials", "scope": APP_SCOPE})
+    _app_token_cache.update(token=data["access_token"], exp=time.time() + int(data.get("expires_in", 7200)))
+    return data["access_token"]
+
+
+async def _taxonomy(path: str) -> dict:
+    token = await _app_token()
+    async with httpx.AsyncClient(timeout=20) as c:
+        r = await c.get(f"{TAXONOMY_API}{path}", headers={"Authorization": f"Bearer {token}", "Accept-Language": "it-IT"})
+    if r.status_code >= 400:
+        raise EbayError(f"eBay {r.status_code}: {r.text[:300]}")
+    return r.json()
+
+
+async def _tree_id() -> str:
+    if "tree_id" not in _app_token_cache:
+        data = await _taxonomy(f"/get_default_category_tree_id?marketplace_id={MARKETPLACE}")
+        _app_token_cache["tree_id"] = data["categoryTreeId"]
+    return _app_token_cache["tree_id"]
+
+
+async def suggest_categories(query: str) -> list[dict]:
+    tree = await _tree_id()
+    data = await _taxonomy(f"/category_tree/{tree}/get_category_suggestions?{urlencode({'q': query})}")
+    out = []
+    for s in data.get("categorySuggestions", []):
+        cat = s["category"]
+        path = " > ".join(a["categoryName"] for a in reversed(s.get("categoryTreeNodeAncestors", [])))
+        out.append({"id": cat["categoryId"], "name": cat["categoryName"], "path": path})
+    return out
+
+
+async def category_aspects(category_id: str) -> list[dict]:
+    tree = await _tree_id()
+    data = await _taxonomy(f"/category_tree/{tree}/get_item_aspects_for_category?category_id={category_id}")
+    out = []
+    for a in data.get("aspects", []):
+        c = a.get("aspectConstraint", {})
+        out.append({
+            "name": a["localizedAspectName"],
+            "required": bool(c.get("aspectRequired")),
+            "usage": c.get("aspectUsage", "OPTIONAL"),
+            "mode": c.get("aspectMode", "FREE_TEXT"),
+            "values": [v["localizedValue"] for v in a.get("aspectValues", [])[:50]],
+        })
+    out.sort(key=lambda x: (not x["required"], x["usage"] != "RECOMMENDED"))
+    return out

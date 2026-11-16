@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import APIRouter, BackgroundTasks, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.responses import PlainTextResponse, RedirectResponse
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, ConfigDict, Field
@@ -24,6 +24,7 @@ ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
 
 import ebay  # noqa: E402  (reads env after load_dotenv)
+from auth import build_auth  # noqa: E402
 
 # -- Config --
 mongo_url = os.environ["MONGO_URL"]
@@ -81,6 +82,9 @@ async def ensure_indexes() -> None:
 # -- App --
 app = FastAPI(title="eBay CSV Sync (Mock)")
 api_router = APIRouter(prefix="/api")
+public_router = APIRouter(prefix="/api")
+auth_router, require_user, seed_admin = build_auth(db)
+api_router.dependencies.append(Depends(require_user))
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
@@ -110,6 +114,16 @@ class ColumnMapping(BaseModel):
     category: Optional[str] = None
 
 
+class AspectRule(BaseModel):
+    column: Optional[str] = None
+    value: Optional[str] = None
+
+
+class AspectMappingIn(BaseModel):
+    ebay_category_id: str = ""
+    aspect_mapping: Dict[str, AspectRule] = Field(default_factory=dict)
+
+
 class CsvSource(BaseModel):
     model_config = ConfigDict(extra="ignore")
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
@@ -119,6 +133,8 @@ class CsvSource(BaseModel):
     file_name: Optional[str] = None
     markup_pct: float = 0.0
     rounding: str = ".90"
+    ebay_category_id: str = ""
+    aspect_mapping: Dict[str, AspectRule] = Field(default_factory=dict)
     mapping: ColumnMapping = Field(default_factory=ColumnMapping)
     headers: List[str] = Field(default_factory=list)
     last_fetched_at: Optional[str] = None
@@ -138,6 +154,8 @@ class Product(BaseModel):
     description: str = ""
     image: str = ""
     category: str = ""
+    ebay_category_id: str = ""
+    aspects: Dict[str, List[str]] = Field(default_factory=dict)
     published: bool = False
     updated_at: str = Field(default_factory=now_iso)
 
@@ -248,6 +266,12 @@ def apply_mapping(row: dict, src: "CsvSource", idx: int) -> dict:
     if not img:
         img = MOCK_IMAGES[idx % len(MOCK_IMAGES)]
 
+    aspects: Dict[str, List[str]] = {}
+    for name, rule in src.aspect_mapping.items():
+        val = (row.get(rule.column, "") if rule.column else "") or (rule.value or "")
+        if val.strip():
+            aspects[name] = [val.strip()[:65]]
+
     return {
         "sku": g(mapping.sku) or f"SKU-{idx+1:05d}",
         "title": g(mapping.title) or f"Prodotto {idx+1}",
@@ -257,11 +281,13 @@ def apply_mapping(row: dict, src: "CsvSource", idx: int) -> dict:
         "description": g(mapping.description),
         "image": img,
         "category": g(mapping.category),
+        "ebay_category_id": src.ebay_category_id,
+        "aspects": aspects,
     }
 
 
 # -- Routes: Health --
-@api_router.get("/")
+@public_router.get("/")
 async def root():
     return {"message": "eBay CSV Sync API", "mode": "LIVE" if ebay.is_configured() else "MOCK"}
 
@@ -282,7 +308,7 @@ SKU-012;Prosciutto crudo 150g;9,40;90;Prosciutto di Parma DOP;Salumi;
 """
 
 
-@api_router.get("/sample-csv")
+@public_router.get("/sample-csv")
 async def sample_csv():
     return PlainTextResponse(DEMO_CSV, media_type="text/csv")
 
@@ -692,7 +718,7 @@ async def ebay_connect():
         raise HTTPException(400, str(exc)) from exc
 
 
-@api_router.get("/ebay/callback")
+@public_router.get("/ebay/callback")
 async def ebay_callback(code: Optional[str] = None, state: Optional[str] = None, error: Optional[str] = None):
     if error or not code or not state:
         await log_event("publish", "error", "Collegamento eBay annullato o rifiutato")
@@ -727,6 +753,36 @@ async def ebay_policies():
         raise HTTPException(502, str(exc)) from exc
 
 
+@api_router.get("/ebay/categories/suggest")
+async def ebay_category_suggest(q: str = Query(..., min_length=2, max_length=100)):
+    try:
+        return await ebay.suggest_categories(q)
+    except ebay.EbayError as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
+@api_router.get("/ebay/aspects")
+async def ebay_aspects(category_id: str = Query(..., pattern=r"^\d{1,12}$")):
+    try:
+        return await ebay.category_aspects(category_id)
+    except ebay.EbayError as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
+@api_router.post("/csv-sources/{source_id}/aspects", response_model=CsvSource)
+async def set_aspects(source_id: str, body: AspectMappingIn):
+    if body.ebay_category_id and not body.ebay_category_id.isdigit():
+        raise HTTPException(400, "ID categoria non valido")
+    doc = await db.csv_sources.find_one({"id": source_id}, {"_id": 0})
+    if not doc:
+        raise HTTPException(404, "Source not found")
+    clean = {k: v.model_dump() for k, v in body.aspect_mapping.items() if k.strip() and (v.column or (v.value or "").strip())}
+    upd = {"ebay_category_id": body.ebay_category_id, "aspect_mapping": clean}
+    await db.csv_sources.update_one({"id": source_id}, {"$set": upd})
+    await log_event("fetch", "info", f"Caratteristiche eBay salvate: {len(clean)} campi", {"source_id": source_id})
+    return CsvSource(**{**doc, **upd})
+
+
 # -- Cron endpoint --
 def _verify_bearer(auth: Optional[str]) -> None:
     if not WEBHOOK_SECRET:
@@ -738,7 +794,7 @@ def _verify_bearer(auth: Optional[str]) -> None:
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 
-@api_router.post("/cron/sync-stock")
+@public_router.post("/cron/sync-stock")
 async def cron_sync_stock(
     background: BackgroundTasks,
     authorization: Optional[str] = Header(default=None),
@@ -757,6 +813,8 @@ async def cron_sync_stock(
 
 
 # -- Mount & middleware --
+app.include_router(auth_router)
+app.include_router(public_router)
 app.include_router(api_router)
 
 app.add_middleware(
@@ -771,6 +829,7 @@ app.add_middleware(
 @app.on_event("startup")
 async def on_startup():
     app.state.index_task = asyncio.create_task(ensure_indexes())
+    await seed_admin()
     # backfill cost_price for products imported before pricing rules existed
     await db.products.update_many({"cost_price": {"$exists": False}}, [{"$set": {"cost_price": "$price"}}])
 

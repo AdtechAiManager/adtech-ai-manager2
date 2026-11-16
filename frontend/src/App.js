@@ -9,13 +9,17 @@ import Catalog from "@/pages/Catalog";
 import Listings from "@/pages/Listings";
 import Logs from "@/pages/Logs";
 import EbaySettings from "@/pages/EbaySettings";
+import Login from "@/pages/Login";
+import { AuthProvider, ProtectedRoute } from "@/lib/auth";
 
 function App() {
   return (
     <div className="App font-body">
       <BrowserRouter>
+        <AuthProvider>
         <Routes>
-          <Route element={<AppShell />}>
+          <Route path="/login" element={<Login />} />
+          <Route element={<ProtectedRoute><AppShell /></ProtectedRoute>}>
             <Route path="/" element={<Navigate to="/dashboard" replace />} />
             <Route path="/dashboard" element={<Dashboard />} />
             <Route path="/sources" element={<Sources />} />
@@ -26,6 +30,7 @@ function App() {
             <Route path="/ebay" element={<EbaySettings />} />
           </Route>
         </Routes>
+        </AuthProvider>
       </BrowserRouter>
       <Toaster position="top-right" richColors />
     </div>
