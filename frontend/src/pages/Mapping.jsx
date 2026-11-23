@@ -29,13 +29,13 @@ function autoDetect(headers) {
     return null;
   };
   return {
-    sku: pick(["sku", "codice", "code", "id"]),
+    sku: pick(["sku", "codarticolo", "cod_articolo", "codice articolo", "codice", "code", "id"]),
     title: pick(["title", "titolo", "name", "nome"]),
     price: pick(["price", "prezzo", "cost"]),
     quantity: pick(["quantity", "qty", "stock", "quantita", "giacenza"]),
-    description: pick(["description", "descrizione", "desc"]),
+    description: pick(["description", "desclunga", "descrizione lunga", "descbreve", "descrizione", "desc"]),
     image: pick(["image", "immagine", "img", "photo", "picture"]),
-    category: pick(["category", "categoria", "type"]),
+    category: pick(["category", "categoria", "catmerceologica", "type"]),
   };
 }
 

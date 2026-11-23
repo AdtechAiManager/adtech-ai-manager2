@@ -235,13 +235,23 @@ def apply_pricing(cost: float, markup_pct: float, rounding: str) -> float:
     return round(price, 2)
 
 
+CSV_DELIMITERS = (";", ",", "\t", "|")
+
+
+def detect_delimiter(text: str) -> str:
+    # the header line has no free text, so the most frequent candidate there is the separator
+    header = text.lstrip("\ufeff").split("\n", 1)[0]
+    best = max(CSV_DELIMITERS, key=header.count)
+    return best if header.count(best) > 0 else ","
+
+
 def parse_csv(text: str) -> tuple[list[str], list[dict[str, str]]]:
-    # Try semicolon first (common in IT supplier exports), fall back to comma
-    sample = text[:4096]
-    dialect_delim = ";" if sample.count(";") > sample.count(",") else ","
-    reader = csv.DictReader(io.StringIO(text), delimiter=dialect_delim)
-    headers = reader.fieldnames or []
-    rows = [{(k or "").strip(): (v or "").strip() for k, v in row.items()} for row in reader]
+    reader = csv.DictReader(io.StringIO(text), delimiter=detect_delimiter(text))
+    headers = [h.strip() for h in (reader.fieldnames or [])]
+    rows = []
+    for row in reader:
+        # extra fields land under key None as a list; missing fields have value None
+        rows.append({(k or "").strip(): (v or "").strip() for k, v in row.items() if k is not None and not isinstance(v, list)})
     return headers, rows
 
 
@@ -437,6 +447,9 @@ async def _import_source(source_id: str) -> dict:
     if not doc:
         raise HTTPException(404, "Source not found")
     src = CsvSource(**doc)
+    missing_map = [f for f in ("sku", "title", "price", "quantity") if not getattr(src.mapping, f)]
+    if missing_map:
+        raise HTTPException(400, f"Configura il mapping prima di importare: mancano {', '.join(missing_map)} (Fonti CSV \u2192 Mapping)")
     text = await source_text(doc)
     headers, rows = parse_csv(text)
 
@@ -588,7 +601,7 @@ async def _publish_one(product: dict, mode: str, settings: dict) -> Listing:
     }
     if mode == "live":
         img = product.get("image", "")
-        if not img.startswith("https://") or img in MOCK_IMAGES:
+        if not img.startswith(("https://", "http://")) or img in MOCK_IMAGES:
             raise ebay.EbayError("Manca una foto reale del prodotto: in Mapping associa la colonna immagine del CSV (link https).")
         prev_offer = existing.get("offer_id") if existing and existing.get("mode") == "live" else None
         res = await ebay.publish(db, product, settings, prev_offer)

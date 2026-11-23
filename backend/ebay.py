@@ -206,8 +206,11 @@ async def create_location(db, key: str, name: str, address: dict) -> None:
 
 def _inventory_item(product: dict, condition: str) -> dict:
     product_block = {"title": product["title"][:80], "description": product.get("description") or product["title"]}
-    if product.get("image", "").startswith("https://"):
-        product_block["imageUrls"] = [product["image"]]
+    img = product.get("image", "")
+    if img.startswith("http://"):
+        img = "https://" + img[len("http://"):]  # eBay only accepts https picture URLs
+    if img.startswith("https://"):
+        product_block["imageUrls"] = [img]
     if product.get("aspects"):
         product_block["aspects"] = product["aspects"]
     return {
