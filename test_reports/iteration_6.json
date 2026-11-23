@@ -1,0 +1,31 @@
+{
+  "summary": "Frontend-only verification of the removeChild crash fix on /ebay (customer case). Logged in as temporary test_qa@example.com. Checked the meta tags: lang='it', translate='no', meta google=notranslate, title 'eBay Sync'. Reproduced the reported flow: 'Carica da eBay' returned 200 with real data (12 locations, 3 payment, 40 fulfillment, 29 return policies, no errors). I then simulated Google Translate: every text node was wrapped in <font><font>, and a MutationObserver re-wrapped new text nodes. After that I picked an option in all 4 policy selects with ArrowDown+Enter. Result: no pageerror, no runtime overlay, and the page stayed usable. Under the same simulation I navigated to /catalog and /sources, opened and closed the 'Nuova fonte' dialog and the Power Tech Prezzo dialog (no saving), and went back to /ebay. No crash. Without the simulation the selects show the chosen values cleanly. /dashboard, /catalog, /listings and /logs all render; the DB holds 1921 products. The only console errors were the expected 401s from /api/auth/me and /api/auth/refresh before login. Nothing was saved, published, imported or disconnected.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "PolicySelect (Radix SelectValue) while browser translation is active", "issue": "Cosmetic only. With the translation simulation on, the trigger shows the stale placeholder next to the chosen value (e.g. 'Seleziona…Lecce'). The domGuard skips the removal of the moved node, so the translated <font> placeholder stays. No crash, and the selected value is correct. translate='no' should stop real Chrome from translating anyway.", "selector": "[data-testid=ebay-merchant_location_key]", "priority": "LOW"}
+    ],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "/ebay (scrolled)", "issues": ["The sidebar nav links scroll out of view while the sidebar footer stays visible. The nav is not sticky on long pages. Minor."]},
+      {"screen": "/catalog", "issues": ["All 1921 rows render at once with no pagination or virtualization (about 240KB of text in the DOM). This may be slow on weaker devices."]}
+    ]
+  },
+  "test_report_links": [],
+  "action_items": [
+    "Optional: guard the stale-placeholder case, e.g. give SelectValue a key that changes with the value so it remounts, or render the selected label explicitly.",
+    "Optional: paginate or virtualize the catalog table."
+  ],
+  "critical_code_review_comments": [
+    "domGuard.removeChild: when child.parentNode !== this it removes the child from its actual parent. That is the right way to clean up for translators. When child.parentNode is null it returns silently. Fine.",
+    "domGuard.insertBefore falls back to appending when the reference node was moved. This can change element order in rare cases, which is acceptable in exchange for not crashing.",
+    "index.html still has the meta description 'A product of emergent.sh'. Consider an Italian app description."
+  ],
+  "updated_files": [],
+  "success_rate": {"backend": "N/A (skipped)", "frontend": "100%"},
+  "seed_data_creation": "None. No data modified.",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Customer case verified with test_qa@example.com (temporary). Translation simulation: wrap text nodes in <font><font>, plus a MutationObserver. Policy select testids: ebay-merchant_location_key, ebay-payment_policy_id, ebay-fulfillment_policy_id, ebay-return_policy_id. Never click ebay-save-settings, ebay-disconnect or ebay-connect. Could not reproduce with real Chrome auto-translate, because headless Playwright has no translator; the DOM-level simulation was used instead. The owner's own session was not used.",
+  "rca of the issue": "Root cause: index.html had lang='en' while the UI is Italian, so Chrome/Edge offered or applied auto-translate. The translator wraps React text nodes in <font> elements. When the Radix SelectValue swapped the 'Seleziona…' placeholder for the chosen value, React called removeChild on a text node that was no longer its child, and the call threw. Mitigation verified: lang='it' translate='no' + meta notranslate prevent translation, and domGuard.js (imported first) makes removeChild/insertBefore tolerant. The simulated sequence no longer crashes."
+}

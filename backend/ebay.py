@@ -1,6 +1,7 @@
 """eBay Production Sell Inventory API client (OAuth Authorization Code)."""
 import base64
 import os
+import re
 import secrets
 import time
 from datetime import datetime, timezone
@@ -211,6 +212,13 @@ def _inventory_item(product: dict, condition: str) -> dict:
         img = "https://" + img[len("http://"):]  # eBay only accepts https picture URLs
     if img.startswith("https://"):
         product_block["imageUrls"] = [img]
+    if product.get("brand"):
+        product_block["brand"] = product["brand"][:65]
+    if product.get("mpn"):
+        product_block["mpn"] = product["mpn"][:65]
+    ean = (product.get("ean") or "").strip()
+    if ean.isdigit() and 8 <= len(ean) <= 14:
+        product_block["ean"] = [ean]
     if product.get("aspects"):
         product_block["aspects"] = product["aspects"]
     return {
@@ -224,9 +232,11 @@ async def publish(db, product: dict, settings: dict, existing_offer_id: Optional
     """Create/replace inventory item, create offer (if new), publish. Returns offer_id + listing_id."""
     sku = product["sku"]
     category_id = resolve_category(product, settings)
+    if not category_id:
+        raise EbayError(f"Manca la categoria eBay per la categoria fornitore \u00ab{product.get('category') or 'senza categoria'}\u00bb: sceglila in Fonti CSV \u2192 Mapping \u2192 Categorie eBay.")
     missing = [n for n in await required_aspects(category_id) if not product.get("aspects", {}).get(n)]
     if missing:
-        raise EbayError(f"Mancano caratteristiche obbligatorie per la categoria {category_id}: {', '.join(missing)}. Compilale in Fonti CSV → Mapping e reimporta.")
+        raise EbayError(f"Mancano caratteristiche obbligatorie per la categoria {category_id}: {', '.join(missing)}. Compilale nel Catalogo: pulsante Compila nella colonna Categoria eBay.")
     await api(db, "PUT", f"{INVENTORY_API}/inventory_item/{sku}", _inventory_item(product, settings.get("condition") or "NEW"))
     offer = {
         "sku": sku,
@@ -303,13 +313,29 @@ async def _taxonomy(path: str) -> dict:
 _aspects_cache: dict = {}
 
 
-async def required_aspects(category_id: str) -> list[str]:
+async def aspects_cached(category_id: str) -> list[dict]:
     hit = _aspects_cache.get(category_id)
     if hit and hit[0] > time.time():
         return hit[1]
-    names = [a["name"] for a in await category_aspects(category_id) if a["required"]]
-    _aspects_cache[category_id] = (time.time() + 6 * 3600, names)
-    return names
+    data = await category_aspects(category_id)
+    _aspects_cache[category_id] = (time.time() + 6 * 3600, data)
+    return data
+
+
+async def required_aspects(category_id: str) -> list[str]:
+    return [a["name"] for a in await aspects_cached(category_id) if a["required"]]
+
+
+def match_value_from_title(values: list[str], title: str) -> Optional[str]:
+    """Pick the longest eBay-allowed value that appears in the title as a whole token ("256GB" matches "256 GB")."""
+    low = title.lower()
+    for v in sorted(values, key=len, reverse=True):
+        if len(v.strip()) < 2:
+            continue
+        pattern = r"(?<![a-z0-9])" + r"\s*".join(re.escape(part) for part in v.lower().split()) + r"(?![a-z0-9])"
+        if re.search(pattern, low):
+            return v
+    return None
 
 
 def resolve_category(product: dict, settings: dict) -> str:
@@ -336,6 +362,33 @@ async def suggest_categories(query: str) -> list[dict]:
     return out
 
 
+_STOPWORDS = {"per", "di", "da", "con", "e", "il", "la", "lo", "le", "in", "the", "for", "and", "universale", "originale"}
+
+
+def _title_keywords(title: str, brand: str = "") -> list[str]:
+    t = title.lower()
+    if brand:
+        t = t.replace(brand.lower(), " ")
+    t = re.sub(r"\b[a-z]*\d[\w./-]*\b", " ", t)  # drop codes, sizes, model numbers
+    t = re.sub(r"[^a-zà-ù ]", " ", t)
+    return [w for w in t.split() if w not in _STOPWORDS and len(w) > 1]
+
+
+async def best_categories(title: str, brand: str = "") -> list[dict]:
+    """Specific eBay categories for a product title; generic 'Altro…' ones only as last resort."""
+    words = _title_keywords(title, brand)
+    queries = list(dict.fromkeys(q for q in (" ".join(words), " ".join(words[:3]), " ".join(words[:2]), title[:80]) if q.strip()))
+    specific, generic = [], []
+    for q in queries:
+        for s in await suggest_categories(q):
+            bucket = generic if s["name"].lower().startswith("altro") else specific
+            if all(x["id"] != s["id"] for x in specific + generic):
+                bucket.append(s)
+        if len(specific) >= 3:
+            break
+    return (specific + generic)[:5]
+
+
 async def category_aspects(category_id: str) -> list[dict]:
     tree = await _tree_id()
     data = await _taxonomy(f"/category_tree/{tree}/get_item_aspects_for_category?category_id={category_id}")
@@ -347,7 +400,7 @@ async def category_aspects(category_id: str) -> list[dict]:
             "required": bool(c.get("aspectRequired")),
             "usage": c.get("aspectUsage", "OPTIONAL"),
             "mode": c.get("aspectMode", "FREE_TEXT"),
-            "values": [v["localizedValue"] for v in a.get("aspectValues", [])[:50]],
+            "values": [v["localizedValue"] for v in a.get("aspectValues", [])[:300]],
         })
     out.sort(key=lambda x: (not x["required"], x["usage"] != "RECOMMENDED"))
     return out

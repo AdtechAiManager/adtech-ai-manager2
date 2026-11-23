@@ -4,6 +4,7 @@ import io
 import logging
 import math
 import os
+import re
 import secrets as pysecrets
 import uuid
 from contextlib import suppress
@@ -114,11 +115,23 @@ class ColumnMapping(BaseModel):
     description: Optional[str] = None
     image: Optional[str] = None
     category: Optional[str] = None
+    brand: Optional[str] = None
+    mpn: Optional[str] = None
+    ean: Optional[str] = None
 
 
 class AspectRule(BaseModel):
     column: Optional[str] = None
     value: Optional[str] = None
+
+
+class CategoryChoice(BaseModel):
+    id: str = Field(pattern=r"^\d{1,12}$")
+    name: str = Field(default="", max_length=200)
+
+
+class CategoryMapIn(BaseModel):
+    category_map: Dict[str, CategoryChoice] = Field(default_factory=dict)
 
 
 class AspectMappingIn(BaseModel):
@@ -137,6 +150,7 @@ class CsvSource(BaseModel):
     rounding: str = ".90"
     ebay_category_id: str = ""
     aspect_mapping: Dict[str, AspectRule] = Field(default_factory=dict)
+    category_map: Dict[str, CategoryChoice] = Field(default_factory=dict)
     mapping: ColumnMapping = Field(default_factory=ColumnMapping)
     headers: List[str] = Field(default_factory=list)
     last_fetched_at: Optional[str] = None
@@ -157,7 +171,12 @@ class Product(BaseModel):
     image: str = ""
     category: str = ""
     ebay_category_id: str = ""
+    ebay_category_name: str = ""
+    brand: str = ""
+    mpn: str = ""
+    ean: str = ""
     aspects: Dict[str, List[str]] = Field(default_factory=dict)
+    extra_aspects: Dict[str, List[str]] = Field(default_factory=dict)
     published: bool = False
     updated_at: str = Field(default_factory=now_iso)
 
@@ -255,6 +274,11 @@ def parse_csv(text: str) -> tuple[list[str], list[dict[str, str]]]:
     return headers, rows
 
 
+def _ebay_category_for(src: "CsvSource", supplier_category: str) -> str:
+    choice = src.category_map.get(supplier_category)
+    return choice.id if choice else src.ebay_category_id
+
+
 def apply_mapping(row: dict, src: "CsvSource", idx: int) -> dict:
     mapping = src.mapping
     def g(key: Optional[str], default: str = "") -> str:
@@ -283,6 +307,13 @@ def apply_mapping(row: dict, src: "CsvSource", idx: int) -> dict:
         val = (row.get(rule.column, "") if rule.column else "") or (rule.value or "")
         if val.strip():
             aspects[name] = [val.strip()[:65]]
+    brand, mpn = g(mapping.brand), g(mapping.mpn)
+    ean = re.sub(r"\D", "", g(mapping.ean))  # supplier exports often prefix EANs with ' to keep leading zeros
+    # eBay asks for these on almost every category: fill them from the CSV unless mapped explicitly
+    if brand and "Marca" not in aspects:
+        aspects["Marca"] = [brand[:65]]
+    if mpn and "MPN" not in aspects:
+        aspects["MPN"] = [mpn[:65]]
 
     return {
         "sku": g(mapping.sku) or f"SKU-{idx+1:05d}",
@@ -293,7 +324,10 @@ def apply_mapping(row: dict, src: "CsvSource", idx: int) -> dict:
         "description": g(mapping.description),
         "image": img,
         "category": g(mapping.category),
-        "ebay_category_id": src.ebay_category_id,
+        "ebay_category_id": _ebay_category_for(src, g(mapping.category)),
+        "brand": brand,
+        "mpn": mpn,
+        "ean": ean,
         "aspects": aspects,
     }
 
@@ -461,10 +495,11 @@ async def _import_source(source_id: str) -> dict:
         if existing:
             if existing.get("published") and existing.get("quantity", 0) > 0 and mapped["quantity"] == 0:
                 went_oos.append({"sku": mapped["sku"], "title": mapped["title"], "source": src.name})
-            await db.products.update_one(
-                {"id": existing["id"]},
-                {"$set": {**mapped, "updated_at": now_iso()}},
-            )
+            upd = {**mapped, "updated_at": now_iso()}
+            if not upd["ebay_category_id"]:
+                # keep a category chosen automatically or by hand for this product
+                upd.pop("ebay_category_id")
+            await db.products.update_one({"id": existing["id"]}, {"$set": upd})
             updated += 1
         else:
             prod = Product(source_id=src.id, **mapped)
@@ -561,7 +596,9 @@ def _mock_ebay_item_id() -> str:
     return "EB-" + pysecrets.token_hex(5).upper()
 
 
-EBAY_SETTINGS_FIELDS = ("merchant_location_key", "payment_policy_id", "fulfillment_policy_id", "return_policy_id", "category_id")
+EBAY_SETTINGS_FIELDS = ("merchant_location_key", "payment_policy_id", "fulfillment_policy_id", "return_policy_id")
+SETTINGS_LABELS = {"merchant_location_key": "magazzino", "payment_policy_id": "policy pagamento",
+                   "fulfillment_policy_id": "policy spedizione", "return_policy_id": "policy reso"}
 
 
 class EbaySettings(BaseModel):
@@ -587,6 +624,105 @@ def _stock_status(qty: int) -> str:
     return "ACTIVE" if qty > 0 else "OUT_OF_STOCK"
 
 
+async def _auto_category(product: dict, settings: dict) -> dict:
+    """Ask eBay for the best category from the product title when none is set; persists the choice."""
+    if ebay.resolve_category(product, settings):
+        return product
+    suggestions = await ebay.best_categories(product["title"], product.get("brand", ""))
+    if not suggestions:
+        return product
+    best = suggestions[0]
+    upd = {"ebay_category_id": best["id"], "ebay_category_name": best["name"]}
+    await db.products.update_one({"id": product["id"]}, {"$set": upd})
+    return {**product, **upd, "_alternatives": suggestions}
+
+
+async def _complete_aspects(product: dict, category_id: str) -> tuple[dict, list[dict]]:
+    """Merge CSV aspects with per-product ones, auto-fill missing required ones from the title.
+    Returns (product with merged aspects, missing required aspects with allowed values)."""
+    extra = dict(product.get("extra_aspects") or {})
+    merged = {**(product.get("aspects") or {}), **extra}
+    missing = []
+    changed = False
+    for a in await ebay.aspects_cached(category_id):
+        if not a["required"] or merged.get(a["name"]):
+            continue
+        val = ebay.match_value_from_title(a["values"], product["title"])
+        if val:
+            extra[a["name"]] = [val]
+            merged[a["name"]] = [val]
+            changed = True
+        else:
+            missing.append({"name": a["name"], "values": a["values"][:100], "mode": a["mode"]})
+    if changed:
+        await db.products.update_one({"id": product["id"]}, {"$set": {"extra_aspects": extra}})
+    return {**product, "extra_aspects": extra, "aspects": merged}, missing
+
+
+class SuggestIn(BaseModel):
+    product_ids: List[str] = Field(min_length=1, max_length=50)
+    force: bool = False
+
+
+@api_router.post("/products/suggest-categories")
+async def suggest_product_categories(body: SuggestIn):
+    settings = await get_ebay_settings()
+    out = []
+    for pid in body.product_ids:
+        prod = await db.products.find_one({"id": pid}, {"_id": 0})
+        if not prod:
+            continue
+        try:
+            if body.force:
+                prod = {**prod, "ebay_category_id": "", "ebay_category_name": ""}
+                if str(prod.get("category", "")).isdigit():
+                    prod["category"] = ""
+            prod = await _auto_category(prod, settings)
+            cat = ebay.resolve_category(prod, settings)
+            missing = (await _complete_aspects(prod, cat))[1] if cat else []
+            out.append({"id": pid, "ebay_category_id": cat, "ebay_category_name": prod.get("ebay_category_name", ""),
+                        "alternatives": prod.get("_alternatives", []), "missing_aspects": [m["name"] for m in missing],
+                        "missing_detail": missing})
+        except ebay.EbayError as exc:
+            out.append({"id": pid, "error": str(exc)[:300]})
+    return out
+
+
+class ProductCategoryIn(BaseModel):
+    ebay_category_id: str = Field(pattern=r"^\d{1,12}$")
+    ebay_category_name: str = Field(default="", max_length=200)
+
+
+@api_router.post("/products/{product_id}/category")
+async def set_product_category(product_id: str, body: ProductCategoryIn):
+    res = await db.products.update_one({"id": product_id}, {"$set": body.model_dump()})
+    if not res.matched_count:
+        raise HTTPException(404, "Product not found")
+    return {"ok": True, **body.model_dump()}
+
+
+class ProductAspectsIn(BaseModel):
+    aspects: Dict[str, str] = Field(max_length=30)
+
+
+@api_router.post("/products/{product_id}/aspects")
+async def set_product_aspects(product_id: str, body: ProductAspectsIn):
+    prod = await db.products.find_one({"id": product_id}, {"_id": 0, "extra_aspects": 1})
+    if prod is None:
+        raise HTTPException(404, "Product not found")
+    extra = dict(prod.get("extra_aspects") or {})
+    for name, value in body.aspects.items():
+        name, value = name.strip()[:65], value.strip()[:65]
+        if not name:
+            continue
+        if value:
+            extra[name] = [value]
+        else:
+            extra.pop(name, None)
+    await db.products.update_one({"id": product_id}, {"$set": {"extra_aspects": extra}})
+    return {"ok": True, "extra_aspects": extra}
+
+
 async def _publish_one(product: dict, mode: str, settings: dict) -> Listing:
     existing = await db.listings.find_one({"product_id": product["id"]}, {"_id": 0})
     base = {
@@ -604,6 +740,8 @@ async def _publish_one(product: dict, mode: str, settings: dict) -> Listing:
         if not img.startswith(("https://", "http://")) or img in MOCK_IMAGES:
             raise ebay.EbayError("Manca una foto reale del prodotto: in Mapping associa la colonna immagine del CSV (link https).")
         prev_offer = existing.get("offer_id") if existing and existing.get("mode") == "live" else None
+        product = await _auto_category(product, settings)
+        product, _ = await _complete_aspects(product, ebay.resolve_category(product, settings)) if ebay.resolve_category(product, settings) else (product, [])
         res = await ebay.publish(db, product, settings, prev_offer)
         base["offer_id"] = res["offer_id"]
         item_id = res.get("listing_id") or (existing or {}).get("ebay_item_id") or res["offer_id"]
@@ -640,7 +778,7 @@ async def _publish_context() -> tuple[str, dict]:
     if mode == "live":
         missing = [f for f in EBAY_SETTINGS_FIELDS if not settings.get(f)]
         if missing:
-            raise HTTPException(400, f"Completa le impostazioni eBay prima di pubblicare: {', '.join(missing)}")
+            raise HTTPException(400, f"Completa le impostazioni eBay prima di pubblicare (Collegamento eBay): manca {', '.join(SETTINGS_LABELS[m] for m in missing)}")
     return mode, settings
 
 
@@ -803,16 +941,19 @@ async def ebay_readiness():
     st = await ebay.status(db)
     settings = await get_ebay_settings()
     missing_settings = [f for f in EBAY_SETTINGS_FIELDS if not settings.get(f)]
-    sources = await db.csv_sources.find({}, {"_id": 0, "id": 1, "name": 1, "ebay_category_id": 1, "aspect_mapping": 1}).to_list(100)
+    sources = await db.csv_sources.find({}, {"_id": 0, "id": 1, "name": 1, "ebay_category_id": 1, "aspect_mapping": 1, "category_map": 1}).to_list(100)
     aspect_issues = []
     if st["configured"]:
         for s in sources:
-            cat = s.get("ebay_category_id") or settings.get("category_id")
-            if not cat:
+            cats = list(dict.fromkeys([c["id"] for c in (s.get("category_map") or {}).values()] + [s.get("ebay_category_id") or settings.get("category_id") or ""]))
+            cats = [c for c in cats if c]
+            if not cats:
                 aspect_issues.append({"source_id": s["id"], "source": s["name"], "issue": "Nessuna categoria eBay scelta"})
                 continue
+            req: List[str] = []
             try:
-                req = await ebay.required_aspects(cat)
+                for c in cats[:15]:
+                    req.extend(n for n in await ebay.required_aspects(c) if n not in req)
             except ebay.EbayError as exc:
                 aspect_issues.append({"source_id": s["id"], "source": s["name"], "issue": str(exc)[:200]})
                 continue
@@ -929,6 +1070,38 @@ async def ebay_aspects(category_id: str = Query(..., pattern=r"^\d{1,12}$")):
         return await ebay.category_aspects(category_id)
     except ebay.EbayError as exc:
         raise HTTPException(502, str(exc)) from exc
+
+
+@api_router.get("/csv-sources/{source_id}/categories")
+async def source_categories(source_id: str):
+    doc = await db.csv_sources.find_one({"id": source_id}, {"_id": 0})
+    if not doc:
+        raise HTTPException(404, "Source not found")
+    pipeline = [
+        {"$match": {"source_id": source_id}},
+        {"$group": {"_id": "$category", "products": {"$sum": 1}, "in_stock": {"$sum": {"$cond": [{"$gt": ["$quantity", 0]}, 1, 0]}}}},
+        {"$sort": {"in_stock": -1, "_id": 1}},
+    ]
+    cmap = doc.get("category_map") or {}
+    rows = await db.products.aggregate(pipeline).to_list(1000)
+    return [{"supplier_category": r["_id"] or "", "products": r["products"], "in_stock": r["in_stock"],
+             "ebay": cmap.get(r["_id"] or "")} for r in rows]
+
+
+@api_router.post("/csv-sources/{source_id}/category-map", response_model=CsvSource)
+async def set_category_map(source_id: str, body: CategoryMapIn):
+    doc = await db.csv_sources.find_one({"id": source_id}, {"_id": 0})
+    if not doc:
+        raise HTTPException(404, "Source not found")
+    cmap = {k: v.model_dump() for k, v in body.category_map.items()}
+    await db.csv_sources.update_one({"id": source_id}, {"$set": {"category_map": cmap}})
+    # apply right away so a re-import isn't needed
+    fallback = doc.get("ebay_category_id", "")
+    await db.products.update_many({"source_id": source_id, "category": {"$nin": list(cmap)}}, {"$set": {"ebay_category_id": fallback}})
+    for supplier_cat, choice in cmap.items():
+        await db.products.update_many({"source_id": source_id, "category": supplier_cat}, {"$set": {"ebay_category_id": choice["id"]}})
+    await log_event("fetch", "info", f"Categorie eBay aggiornate: {len(cmap)} categorie fornitore associate", {"source_id": source_id})
+    return CsvSource(**{**doc, "category_map": cmap})
 
 
 @api_router.post("/csv-sources/{source_id}/aspects", response_model=CsvSource)

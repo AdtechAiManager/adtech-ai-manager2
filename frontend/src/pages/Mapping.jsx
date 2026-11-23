@@ -15,7 +15,12 @@ const FIELDS = [
   { key: "description", label: "Descrizione" },
   { key: "image", label: "URL immagine" },
   { key: "category", label: "Categoria" },
+  { key: "brand", label: "Marca", hint: "Usata anche come caratteristica eBay" },
+  { key: "mpn", label: "Codice produttore (MPN)" },
+  { key: "ean", label: "EAN / codice a barre" },
 ];
+
+const NEW_FIELDS = ["brand", "mpn", "ean"];
 
 const NONE = "__none__";
 
@@ -36,6 +41,9 @@ function autoDetect(headers) {
     description: pick(["description", "desclunga", "descrizione lunga", "descbreve", "descrizione", "desc"]),
     image: pick(["image", "immagine", "img", "photo", "picture"]),
     category: pick(["category", "categoria", "catmerceologica", "type"]),
+    brand: pick(["brand", "marca", "produttore", "manufacturer"]),
+    mpn: pick(["mpn", "codiceproduttore", "codice produttore", "part number", "partnumber"]),
+    ean: pick(["ean", "gtin", "barcode", "upc"]),
   };
 }
 
@@ -58,7 +66,9 @@ export default function Mapping() {
       setSource(src || null);
       const existing = src?.mapping || {};
       const hasAny = Object.values(existing).some((v) => v);
-      setMapping(hasAny ? existing : autoDetect(p.data.headers));
+      const auto = autoDetect(p.data.headers);
+      const filled = Object.fromEntries(NEW_FIELDS.map((k) => [k, existing[k] || auto[k]]));
+      setMapping(hasAny ? { ...existing, ...filled } : auto);
     } catch (e) {
       toast.error(e?.response?.data?.detail || "Errore caricamento preview");
     } finally {
