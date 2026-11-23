@@ -22,8 +22,8 @@ export default function Catalog() {
   const [suggesting, setSuggesting] = useState(false);
   const [fillFor, setFillFor] = useState(null);
 
-  const refreshOne = async (id) => {
-    const { data } = await api.post("/products/suggest-categories", { product_ids: [id] });
+  const refreshOne = async (id, withAlternatives = false) => {
+    const { data } = await api.post("/products/suggest-categories", { product_ids: [id], alternatives: withAlternatives });
     setSuggest((prev) => ({ ...prev, [id]: { ...data[0], alternatives: prev[id]?.alternatives?.length ? prev[id].alternatives : data[0].alternatives } }));
   };
 
@@ -77,8 +77,9 @@ export default function Catalog() {
     setSelected(n);
   };
   const toggleAll = () => {
-    if (selected.size === filtered.length) setSelected(new Set());
-    else setSelected(new Set(filtered.map((p) => p.id)));
+    const visible = filtered.slice(0, MAX_ROWS);
+    if (selected.size === visible.length) setSelected(new Set());
+    else setSelected(new Set(visible.map((p) => p.id)));
   };
 
   const publish = async () => {
@@ -139,7 +140,7 @@ export default function Catalog() {
               <thead className="bg-[#F9FAFB] text-[#374151]">
                 <tr>
                   <th className="px-4 py-3 text-left w-10">
-                    <Checkbox data-testid="cat-select-all" checked={selected.size > 0 && selected.size === filtered.length} onCheckedChange={toggleAll} />
+                    <Checkbox data-testid="cat-select-all" checked={selected.size > 0 && selected.size === Math.min(filtered.length, MAX_ROWS)} onCheckedChange={toggleAll} />
                   </th>
                   <th className="px-4 py-3 text-left font-semibold">Prodotto</th>
                   <th className="px-4 py-3 text-left font-semibold">SKU</th>
@@ -169,6 +170,9 @@ export default function Catalog() {
                       {p.ebay_category_id ? (
                         <div className="truncate"><span className="font-semibold">{p.ebay_category_name || "Categoria"}</span> <span className="font-mono text-[#6B7280]">#{p.ebay_category_id}</span></div>
                       ) : <span className="text-[#9CA3AF]">automatica alla pubblicazione</span>}
+                      {p.ebay_category_id && !(suggest[p.id]?.alternatives?.length > 1) && (
+                        <button data-testid={`cat-change-${p.id}`} onClick={() => refreshOne(p.id, true)} className="text-[#0053A0] hover:underline">Cambia categoria</button>
+                      )}
                       {suggest[p.id]?.alternatives?.length > 1 && (
                         <select data-testid={`cat-alt-${p.id}`} value={p.ebay_category_id} onChange={(e) => changeCategory(p, e.target)} className="mt-1 w-full text-xs border border-[#E5E7EB] rounded px-1 py-0.5 bg-white">
                           {suggest[p.id].alternatives.map((a) => <option key={a.id} value={a.id}>{a.name} ({a.path.split(" > ").slice(-1)[0] || a.id})</option>)}

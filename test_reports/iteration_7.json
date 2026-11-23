@@ -1,0 +1,47 @@
+{
+  "summary": "Iteration 7 tested per-product eBay category auto-suggest, title-based aspect autofill, the Compila dialog, the alternatives select, catalog filters, the brand/MPN/EAN mapping, re-fetch preservation, the supplier category map and readiness. Login was test_qa@example.com. Nothing was published, unpublished, saved in eBay settings or saved in the Power Tech mapping: publish routes were blocked in Playwright, and the mapping POST was blocked on the mapping page. Backend: 14 of 15 pytest tests passed. The one failure is a real bug: POST category-map wipes the per-product categories of unmapped supplier categories. Frontend: every requested flow worked with no page errors. Customer case: GET /api/ebay/readiness now shows settings done=true with missing=[], and the code check in _publish_context uses EBAY_SETTINGS_FIELDS (location + 3 policies) with no category_id, so the 'category_id' bulk-publish 400 can no longer happen. This was not reproduced through a real publish because the account is LIVE.",
+  "backend_issues": {
+    "critical": [
+      {"endpoint": "POST /api/csv-sources/{id}/category-map", "issue": "update_many({source_id, category:{$nin: mapped}}, {$set:{ebay_category_id: fallback}}) overwrites the ebay_category_id of every product in an unmapped supplier category with the source fallback, which is usually ''. This erases the categories chosen automatically by suggest or by hand from the alternatives select. Reproduced on a TEST_ source: a product given 33963 by hand had '' after the category of a different supplier category was mapped. If used on Power Tech, it would erase every auto category. It also never sets ebay_category_name, so mapped products show 'Categoria #51071' or keep an old name that no longer matches the id.", "priority": "HIGH"}
+    ],
+    "minor": [
+      {"endpoint": "_import_source / apply_mapping", "issue": "When the source has a non-empty ebay_category_id or a category_map entry, every import (including the hourly one) overwrites the product's ebay_category_id. It does not update ebay_category_name, and it overwrites hand-picked choices. Mapping.jsx still offers the source-level 'Caratteristiche eBay' category search, so saving a category there would make the next hourly sync replace all per-product auto categories."},
+      {"endpoint": "GET /api/ebay/readiness", "issue": "The 'aspects' step is still checked per source and shows 'Nessuna categoria eBay scelta' for Power Tech. It can never be done in the new per-product flow and gives the owner a false warning."},
+      {"endpoint": "POST /api/products/suggest-categories", "issue": "Products that already have an ebay_category_id return alternatives=[] (_auto_category returns early unless force=true), and the UI never sends force. The alternatives select therefore never appears for products already categorized, and there is no way to change them in the UI."},
+      {"endpoint": "ebay.best_categories", "issue": "The title[:80] fallback query adds irrelevant alternatives. 'MEMORIA USB 32GB 2.0 VERBATIM' got 'Altri personaggi (Personaggi da collezione)' and 'Arte (Poster)'. Consider dropping the full-title query or filtering by category path."},
+      {"endpoint": "POST /api/products/{id}/category", "issue": "Changing the category keeps extra_aspects auto-filled for the previous category, for example Formato and Capacità from Memory card. These stale aspects are sent with the new category at publish."},
+      {"endpoint": "data quality", "issue": "Some Power Tech rows have CodiceProduttore='MEMORY CARD' (SanDisk), so MPN='MEMORY CARD' is sent to eBay. For 'MICRO SD/TRANSFLASH', Formato was matched to 'TransFlash' rather than microSD."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "Catalog select-all", "issue": "cat-select-all selects every filtered product (up to 1921), but only 300 rows are rendered. Pubblica su eBay would then publish products the user cannot see, on a LIVE account.", "selector": "[data-testid='cat-select-all']", "priority": "MEDIUM"}
+    ],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Catalog filters", "issues": ["The counts in the brand dropdown cover all products and ignore the selected category (VERBATIM (34) while the category filter was active)."]}
+    ]
+  },
+  "test_report_links": ["/app/backend/tests/test_category_autofill.py", "/app/test_reports/pytest/pytest_iter7.xml"],
+  "action_items": [
+    "Fix set_category_map so it only updates products in the mapped supplier categories (and the fallback only when it is non-empty), and set ebay_category_name too. Never erase per-product auto or manual categories.",
+    "Decide which wins between a source or category-map category and a per-product choice on import; at minimum keep ebay_category_name in sync with ebay_category_id.",
+    "Update the readiness 'aspects' step for the per-product flow, or drop the 'Nessuna categoria eBay scelta' warning when product categories come from suggest.",
+    "Let the UI fetch alternatives for already categorized products (for example force or alternatives-only mode), so the category can be changed.",
+    "Filter irrelevant alternatives from the full-title fallback query.",
+    "Clear the extra_aspects that do not apply when a product's category changes.",
+    "Limit select-all to the visible rows, or confirm before publishing more than are shown."
+  ],
+  "critical_code_review_comments": [
+    "In ebay.publish, the error for a missing category still says 'sceglila in Fonti CSV → Mapping → Categorie eBay', but that UI does not exist (the category map has no UI).",
+    "resolve_category treats a numeric supplier 'category' as an eBay category id. Power Tech categories are not numeric (0 found), but a different supplier with numeric category codes would publish to random eBay categories.",
+    "server.py is 1178 lines; split the routers (products/ebay/sources)."
+  ],
+  "updated_files": ["/app/backend/tests/test_category_autofill.py"],
+  "success_rate": {"backend": "93% (14/15)", "frontend": "100% of requested flows"},
+  "seed_data_creation": "None kept. Suggest-categories was run on Power Tech products (an intended operation), so these now have ebay_category_id set: 271e76e3 (Memory card 96991), 85aed0b9 and cebd6d7c (51071), 89773fa5 (51071), 53faf131 (50602), f524a42d (33963), 68557be8 (123417), f939e06b (set to 56083 by the alt-select test, restored to 51071). The TEST_value Tipo aspect was added via the UI and the API test and removed both times. The TEST_CatMap source was deleted. One Power Tech re-fetch was run.",
+  "retest_needed": true,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Use test_qa@example.com / TestQa-2026!x. Never publish (LIVE). Block **/api/products/bulk-publish and **/api/products/*/publish in Playwright. Run pytest with -n 0 (pytest.ini adds xdist). Product ids used: MEM_CARD 271e76e3-9674-4ed5-ae1a-1f2201c9ab7a, USB 85aed0b9-7d2b-4252-b4f9-86b03434b3fd. Already-categorized products return no alternatives, so to test cat-alt pick an uncategorized product (search by SKU). The category-map test in test_category_autofill.py fails on purpose until the wipe bug is fixed.",
+  "rca of the issue": "Customer case: the old _publish_context required category_id among the eBay settings. EBAY_SETTINGS_FIELDS now lists only location + 3 policies, and readiness shows settings done with missing []. The category is resolved per product (resolve_category, then _auto_category from Taxonomy suggestions) inside _publish_one. The new bug: set_category_map's $nin update_many applies the source fallback to every unmapped product."
+}

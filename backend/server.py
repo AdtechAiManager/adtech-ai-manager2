@@ -662,6 +662,7 @@ async def _complete_aspects(product: dict, category_id: str) -> tuple[dict, list
 class SuggestIn(BaseModel):
     product_ids: List[str] = Field(min_length=1, max_length=50)
     force: bool = False
+    alternatives: bool = False
 
 
 @api_router.post("/products/suggest-categories")
@@ -678,6 +679,8 @@ async def suggest_product_categories(body: SuggestIn):
                 if str(prod.get("category", "")).isdigit():
                     prod["category"] = ""
             prod = await _auto_category(prod, settings)
+            if body.alternatives and not prod.get("_alternatives"):
+                prod["_alternatives"] = await ebay.best_categories(prod["title"], prod.get("brand", ""))
             cat = ebay.resolve_category(prod, settings)
             missing = (await _complete_aspects(prod, cat))[1] if cat else []
             out.append({"id": pid, "ebay_category_id": cat, "ebay_category_name": prod.get("ebay_category_name", ""),
@@ -695,7 +698,8 @@ class ProductCategoryIn(BaseModel):
 
 @api_router.post("/products/{product_id}/category")
 async def set_product_category(product_id: str, body: ProductCategoryIn):
-    res = await db.products.update_one({"id": product_id}, {"$set": body.model_dump()})
+    # title-derived values belong to the old category; they are re-derived for the new one
+    res = await db.products.update_one({"id": product_id}, {"$set": {**body.model_dump(), "extra_aspects": {}}})
     if not res.matched_count:
         raise HTTPException(404, "Product not found")
     return {"ok": True, **body.model_dump()}
@@ -948,8 +952,7 @@ async def ebay_readiness():
             cats = list(dict.fromkeys([c["id"] for c in (s.get("category_map") or {}).values()] + [s.get("ebay_category_id") or settings.get("category_id") or ""]))
             cats = [c for c in cats if c]
             if not cats:
-                aspect_issues.append({"source_id": s["id"], "source": s["name"], "issue": "Nessuna categoria eBay scelta"})
-                continue
+                continue  # categories are picked automatically per product from the title
             req: List[str] = []
             try:
                 for c in cats[:15]:
@@ -1096,10 +1099,9 @@ async def set_category_map(source_id: str, body: CategoryMapIn):
     cmap = {k: v.model_dump() for k, v in body.category_map.items()}
     await db.csv_sources.update_one({"id": source_id}, {"$set": {"category_map": cmap}})
     # apply right away so a re-import isn't needed
-    fallback = doc.get("ebay_category_id", "")
-    await db.products.update_many({"source_id": source_id, "category": {"$nin": list(cmap)}}, {"$set": {"ebay_category_id": fallback}})
     for supplier_cat, choice in cmap.items():
-        await db.products.update_many({"source_id": source_id, "category": supplier_cat}, {"$set": {"ebay_category_id": choice["id"]}})
+        await db.products.update_many({"source_id": source_id, "category": supplier_cat},
+                                      {"$set": {"ebay_category_id": choice["id"], "ebay_category_name": choice.get("name", "")}})
     await log_event("fetch", "info", f"Categorie eBay aggiornate: {len(cmap)} categorie fornitore associate", {"source_id": source_id})
     return CsvSource(**{**doc, "category_map": cmap})
 
