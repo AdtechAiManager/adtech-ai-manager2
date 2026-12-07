@@ -2,9 +2,11 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": "create-react-app",
   "installCommand": "cd frontend && corepack yarn install --non-interactive",
-  "buildCommand": "cd frontend && npm run build",
+  "buildCommand": "cd frontend && REACT_APP_BACKEND_URL= npm run build",
   "outputDirectory": "frontend/build",
   "routes": [
+    { "src": "^/api$", "dest": "https://adtech-ai-manager2.vercel.app/api/" },
+    { "src": "^/api/(.*)$", "dest": "https://adtech-ai-manager2.vercel.app/api/$1" },
     { "handle": "filesystem" },
     { "src": "/(.*)", "dest": "/index.html" }
   ]
