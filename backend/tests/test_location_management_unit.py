@@ -45,9 +45,12 @@ class LocationManagementTests(unittest.IsolatedAsyncioTestCase):
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='https://test', cookies={'session': 'test'})
         self.api = patch('ebay.api', new=AsyncMock(return_value={'locations': LOCATIONS, 'total': 4}))
         self.calls = self.api.start()
+        self.token = patch('ebay._access_token', new=AsyncMock(return_value='test-token'))
+        self.token.start()
 
     async def asyncTearDown(self):
         self.api.stop()
+        self.token.stop()
         await self.client.aclose()
 
     async def test_pages_and_data_require_authentication(self):
