@@ -8,6 +8,7 @@ import { Search, Upload, PackageX, Wand2 } from "lucide-react";
 import { toast } from "sonner";
 import { CatalogFilters } from "@/components/CatalogFilters";
 import { AspectFillDialog } from "@/components/AspectFillDialog";
+import { BulkUpload } from "@/components/BulkUpload";
 
 const MAX_ROWS = 300;
 const MAX_SUGGEST = 50;
@@ -16,6 +17,7 @@ export default function Catalog() {
   const [products, setProducts] = useState([]);
   const [selected, setSelected] = useState(new Set());
   const [q, setQ] = useState("");
+  const [page, setPage] = useState(0);
   const [busy, setBusy] = useState(false);
   const [filters, setFilters] = useState({ category: "", brand: "", available: false });
   const [suggest, setSuggest] = useState({});
@@ -40,6 +42,7 @@ export default function Catalog() {
       && (!filters.brand || p.brand === filters.brand)
       && (!filters.available || p.quantity > 0));
   }, [products, q, filters]);
+  const bulkScope = filtered.filter((p) => selected.has(p.id));
 
   const changeCategory = async (p, el) => {
     const name = el.options[el.selectedIndex].text.split(" (")[0];
@@ -54,9 +57,9 @@ export default function Catalog() {
   };
 
   const findCategories = async () => {
-    const ids = Array.from(selected).slice(0, MAX_SUGGEST);
+    const ids = bulkScope.slice(0, MAX_SUGGEST).map(p => p.id);
     if (!ids.length) return toast.error("Seleziona almeno un prodotto");
-    if (selected.size > MAX_SUGGEST) toast.info(`Cerco le categorie per i primi ${MAX_SUGGEST} prodotti selezionati`);
+    if (bulkScope.length > MAX_SUGGEST) toast.info(`Cerco le categorie per i primi ${MAX_SUGGEST} prodotti selezionati`);
     setSuggesting(true);
     try {
       const { data } = await api.post("/products/suggest-categories", { product_ids: ids });
@@ -76,14 +79,22 @@ export default function Catalog() {
     if (n.has(id)) n.delete(id); else n.add(id);
     setSelected(n);
   };
+  const pages = Math.ceil(filtered.length / MAX_ROWS);
+  const currentPage = Math.max(0, Math.min(page, pages - 1));
+  const visible = filtered.slice(currentPage * MAX_ROWS, (currentPage + 1) * MAX_ROWS);
+  const allChecked = visible.every((p) => selected.has(p.id));
   const toggleAll = () => {
-    const visible = filtered.slice(0, MAX_ROWS);
-    if (selected.size === visible.length) setSelected(new Set());
-    else setSelected(new Set(visible.map((p) => p.id)));
+    const next = new Set(selected);
+    for (const p of visible) {
+      if (allChecked) next.delete(p.id);
+      else next.add(p.id);
+    }
+    setSelected(next);
   };
-
   const publish = async () => {
-    if (selected.size === 0) return toast.error("Seleziona almeno un prodotto");
+    if (selected.size !== 1 || bulkScope.length !== 1 || busy) return;
+    const product = bulkScope[0];
+    if (!window.confirm(`Pubblicare su eBay questo prodotto?\n\n${product.title}\nSKU ${product.sku} · € ${product.price.toFixed(2)} · Quantità ${product.quantity}`)) return;
     setBusy(true);
     try {
       const { data } = await api.post("/products/bulk-publish", { product_ids: Array.from(selected) });
@@ -101,30 +112,50 @@ export default function Catalog() {
 
   return (
     <div className="space-y-6 max-w-[1500px]">
-      <div className="flex items-start justify-between gap-6 flex-wrap">
+      <div className="flex items-start justify-between gap-4 flex-wrap">
         <div>
           <h2 className="font-heading text-3xl font-semibold tracking-tight">Catalogo prodotti</h2>
-          <p className="text-[#6B7280] mt-1">Prodotti importati dai CSV fornitori. Seleziona quelli da pubblicare su eBay.</p>
+          <p className="text-[#6B7280] mt-1">Seleziona i prodotti e usa “Carica in massa” per scegliere quali pubblicare su eBay.</p>
         </div>
-        <div className="flex gap-3 items-center">
-          <div className="relative">
-            <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-[#9CA3AF]" />
-            <Input data-testid="cat-search" placeholder="Cerca SKU o titolo…" value={q} onChange={(e) => setQ(e.target.value)} className="pl-9 w-[260px]" />
-          </div>
-          <Button data-testid="cat-suggest" variant="outline" disabled={selected.size === 0 || suggesting} onClick={findCategories}>
+        <BulkUpload products={bulkScope} disabled={busy || suggesting}
+          onFinished={async () => {
+            setSelected(new Set());
+            try { await load(); } catch { toast.error("Ricarica il catalogo per aggiornare gli stati."); }
+          }} />
+      </div>
+      <div className="flex items-center justify-between gap-3 flex-wrap">
+        <div className="relative w-full sm:w-[260px]">
+          <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-[#9CA3AF]" />
+          <Input data-testid="cat-search" placeholder="Cerca SKU o titolo…" value={q} onChange={(e) => { setQ(e.target.value); setPage(0); }} className="pl-9 w-full" />
+        </div>
+        <div className="flex flex-wrap gap-3 items-center">
+          <Button data-testid="cat-suggest" variant="outline" disabled={!bulkScope.length || suggesting || busy} onClick={findCategories}>
             <Wand2 className={`w-4 h-4 mr-2 ${suggesting ? "animate-pulse" : ""}`} /> {suggesting ? "Cerco…" : "Trova categorie eBay"}
           </Button>
-          <Button data-testid="cat-publish" disabled={selected.size === 0 || busy} onClick={publish} className="bg-[#0053A0] hover:bg-[#003F7D] text-white">
-            <Upload className="w-4 h-4 mr-2" /> Pubblica su eBay ({selected.size})
-          </Button>
+          {selected.size === 1 && bulkScope.length === 1 && (
+            <Button data-testid="cat-publish" variant="outline" disabled={busy || suggesting} onClick={publish}>
+              <Upload className="w-4 h-4" /> Pubblica singolo
+            </Button>
+          )}
         </div>
       </div>
 
       <div className="flex items-center justify-between gap-3 flex-wrap">
-        <CatalogFilters products={products} filters={filters} onChange={setFilters} />
+        <CatalogFilters products={products} filters={filters} onChange={(next) => { setFilters(next); setPage(0); }} />
+      </div>
+      <div className="flex items-center justify-between gap-3 flex-wrap">
         <span data-testid="cat-count" className="text-xs text-[#6B7280]">
-          {filtered.length} prodotti{filtered.length > MAX_ROWS ? ` · mostrati i primi ${MAX_ROWS}, usa filtri o ricerca` : ""} · {selected.size} selezionati
+          {filtered.length} prodotti · {bulkScope.length} selezionati
+          {selected.size > bulkScope.length && ` · ${selected.size - bulkScope.length} fuori filtro esclusi`}
+          {selected.size > 0 && <button className="ml-3 text-[#0053A0] hover:underline" onClick={() => setSelected(new Set())}>Azzera selezione</button>}
         </span>
+        {pages > 1 && (
+          <div className="flex gap-2 items-center text-xs">
+            <Button variant="outline" size="sm" disabled={!currentPage} onClick={() => setPage(currentPage - 1)}>Indietro</Button>
+            {currentPage + 1} di {pages}
+            <Button data-testid="cat-next" variant="outline" size="sm" disabled={currentPage + 1 >= pages} onClick={() => setPage(currentPage + 1)}>Avanti</Button>
+          </div>
+        )}
       </div>
 
       <div className="bg-white border border-[#E5E7EB] rounded-xl overflow-hidden">
@@ -140,7 +171,7 @@ export default function Catalog() {
               <thead className="bg-[#F9FAFB] text-[#374151]">
                 <tr>
                   <th className="px-4 py-3 text-left w-10">
-                    <Checkbox data-testid="cat-select-all" checked={selected.size > 0 && selected.size === Math.min(filtered.length, MAX_ROWS)} onCheckedChange={toggleAll} />
+                    <Checkbox data-testid="cat-select-all" aria-label="Seleziona la pagina" checked={allChecked} onCheckedChange={toggleAll} />
                   </th>
                   <th className="px-4 py-3 text-left font-semibold">Prodotto</th>
                   <th className="px-4 py-3 text-left font-semibold">SKU</th>
@@ -151,10 +182,10 @@ export default function Catalog() {
                 </tr>
               </thead>
               <tbody>
-                {filtered.slice(0, MAX_ROWS).map((p) => (
+                {visible.map((p) => (
                   <tr key={p.id} data-testid={`cat-row-${p.id}`} className="border-t border-[#F3F4F6] row-hover">
                     <td className="px-4 py-3">
-                      <Checkbox data-testid={`cat-check-${p.id}`} checked={selected.has(p.id)} onCheckedChange={() => toggle(p.id)} />
+                      <Checkbox data-testid={`cat-check-${p.id}`} aria-label={`Seleziona ${p.sku}`} checked={selected.has(p.id)} onCheckedChange={() => toggle(p.id)} />
                     </td>
                     <td className="px-4 py-3">
                       <div className="flex items-center gap-3 min-w-0">
