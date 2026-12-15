@@ -1,4 +1,5 @@
 """eBay Production Sell Inventory API client (OAuth Authorization Code)."""
+import asyncio
 import base64
 import os
 import re
@@ -143,14 +144,19 @@ async def _access_token(db, force_refresh: bool = False) -> str:
     return f.decrypt(doc["access_token"].encode()).decode()
 
 
-async def api(db, method: str, url: str, json: Optional[dict] = None) -> dict:
-    token = await _access_token(db)
+async def api(db, method: str, url: str, json: Optional[dict] = None, *, client=None, token=None) -> dict:
+    if client is None:
+        async with httpx.AsyncClient(timeout=30) as shared_client:
+            return await api(db, method, url, json, client=shared_client, token=token)
+    token = token or await _access_token(db)
     headers = {"Content-Type": "application/json", "Content-Language": "it-IT", "Accept-Language": "it-IT"}
-    async with httpx.AsyncClient(timeout=30) as c:
-        r = await c.request(method, url, json=json, headers={**headers, "Authorization": f"Bearer {token}"})
+    try:
+        r = await client.request(method, url, json=json, headers={**headers, "Authorization": f"Bearer {token}"})
         if r.status_code == 401:
             token = await _access_token(db, force_refresh=True)
-            r = await c.request(method, url, json=json, headers={**headers, "Authorization": f"Bearer {token}"})
+            r = await client.request(method, url, json=json, headers={**headers, "Authorization": f"Bearer {token}"})
+    except httpx.RequestError as exc:
+        raise EbayError("Connessione a eBay non riuscita. Riprova il caricamento.") from exc
     if r.status_code >= 400:
         raise EbayError(_readable_error(r))
     return r.json() if r.content else {}
@@ -170,26 +176,37 @@ def _readable_error(r: httpx.Response) -> str:
 
 
 async def list_policies(db) -> dict:
-    """Each section loads independently so one eBay refusal doesn't hide the rest."""
+    """Load independent sections concurrently with one client and token lookup."""
     out: dict = {"errors": {}}
-    for kind, key in (("payment_policy", "paymentPolicies"), ("fulfillment_policy", "fulfillmentPolicies"), ("return_policy", "returnPolicies")):
+    token = await _access_token(db)
+
+    async def load_policy(client, kind, key):
         id_key = {"payment_policy": "paymentPolicyId", "fulfillment_policy": "fulfillmentPolicyId", "return_policy": "returnPolicyId"}[kind]
         try:
-            data = await api(db, "GET", f"{ACCOUNT_API}/{kind}?marketplace_id={MARKETPLACE}")
+            data = await api(db, "GET", f"{ACCOUNT_API}/{kind}?marketplace_id={MARKETPLACE}", client=client, token=token)
             out[kind] = [{"id": p[id_key], "name": p.get("name", p[id_key])} for p in data.get(key, [])]
         except EbayError as exc:
             out[kind] = []
             out["errors"][kind] = str(exc)
-    try:
-        locs = await api(db, "GET", f"{INVENTORY_API}/location?limit=100")
-        out["locations"] = [{"id": loc["merchantLocationKey"], "name": loc.get("name") or loc["merchantLocationKey"]} for loc in locs.get("locations", [])]
-        visibility = await db.app_config.find_one({"key": "ebay_location_visibility"})
-        if visibility is not None:
-            allowed = set(visibility.get("value", []))
-            out["locations"] = [loc for loc in out["locations"] if loc["id"] in allowed]
-    except EbayError as exc:
-        out["locations"] = []
-        out["errors"]["locations"] = str(exc)
+    async def load_locations(client):
+        try:
+            locs = await api(db, "GET", f"{INVENTORY_API}/location?limit=100", client=client, token=token)
+            out["locations"] = [{"id": loc["merchantLocationKey"], "name": loc.get("name") or loc["merchantLocationKey"]} for loc in locs.get("locations", [])]
+            visibility = await db.app_config.find_one({"key": "ebay_location_visibility"})
+            if visibility is not None:
+                allowed = set(visibility.get("value", []))
+                out["locations"] = [loc for loc in out["locations"] if loc["id"] in allowed]
+        except EbayError as exc:
+            out["locations"] = []
+            out["errors"]["locations"] = str(exc)
+
+    async with httpx.AsyncClient(timeout=30) as client:
+        await asyncio.gather(
+            load_policy(client, "payment_policy", "paymentPolicies"),
+            load_policy(client, "fulfillment_policy", "fulfillmentPolicies"),
+            load_policy(client, "return_policy", "returnPolicies"),
+            load_locations(client),
+        )
     # 20403 = seller not opted in to Business Policies
     out["needs_policy_opt_in"] = any("20403" in e or "not eligible for Business Policy" in e for e in out["errors"].values())
     return out
