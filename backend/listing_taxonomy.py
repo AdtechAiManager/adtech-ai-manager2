@@ -15,8 +15,12 @@ def _norm(value):
 # Use eBay's IDs, never a fixed mapping. In particular a phone mentioned after
 # "cover per" identifies the target device, not the item being sold.
 _PHONE = r"(?:smartphone|cellulare|telefono cellulare|apple iphone)\b"
+_COFFEE = r"(?:macchina|macchinetta) (?:da |per )?caff[eè]"
+_CAPSULES = "macchina da caffè a capsule"
+_POD_MACHINES = r"\bmacchin\w*\b.*\b(?:ciald[ae]|capsul[ae])\b"
 _FAMILIES = (
-    (r"(?:macchina|macchinetta) (?:da |per )?caff[eè]", "macchina da caffè", r"macchin\w* .*caff"),
+    (_COFFEE + r".*\b(?:a modo mio|nespresso|dolce gusto|capsul[ae]|ciald[ae])\b", _CAPSULES, _POD_MACHINES),
+    (_COFFEE, "macchina da caffè", r"macchin\w* .*(?:caff|espresso)"),
     (r"(?:cover|custodia|case)\b.*\b(?:iphone|galaxy|smartphone|cellular\w*|telefono)\b",
      "cover per smartphone", r"\b(?:cover|custodie|custodia|gusci)\b"),
     (_PHONE, "smartphone", r"\b(?:cellulari|smartphone)\b"),
@@ -44,6 +48,10 @@ async def _category(product, settings, result):
         if not family:
             return False
         query = family[0]
+        if query == _CAPSULES:
+            return _PARTS.search(text) or not re.search(_POD_MACHINES, text)
+        if query == "macchina da caffè" and re.search(r"\bamerican[oa]\b", text):
+            return not re.search(r"\b(?:american[oa]|filtro)\b", _norm(title))
         if query == "smartphone":
             return _PARTS.search(text) or re.search(r"\b(?:cover|custodie|pellicole|caricabatterie|batterie)\b", text)
         if query == "cover per smartphone":

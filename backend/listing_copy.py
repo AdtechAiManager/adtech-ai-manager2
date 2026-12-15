@@ -58,6 +58,15 @@ _PRIVATE = re.compile(
     r"|(?<![\w-])(?:\+?39[ .-]?)?[03](?:[ .-]?\d){8,10}(?![\w-])", re.I)
 _EMPTY = re.compile(r"(?:n[./ ]?[ad]|n[./ ]?d\.?|non (?:applicabile|disponibile|specificato)|"
                     r"senza marca|nessun[ao]?|no (?:brand|mpn)|does not apply|unknown|null|none|nd|na|-+|0+)", re.I)
+_SLOGAN = re.compile(
+    r"^(?:caratteristiche\b[^:]{0,40}$|entra (?:nella|in una) nuova era\b|gusta\b|elegante e compatta\b)"
+    r"|\b(?:incredibil[ei]|senza limiti|senza sforzo|come al bar|in totale relax|"
+    r"attenzione al dettaglio|assicura prestazioni|ogni immagine è|la libertà di)\b", re.I)
+_PHONE_DETAILS = (
+    ("Processore", r"^(?:il )?processore ((?:Exynos|Dimensity|Helio|Snapdragon)\s+[a-z]?\d+\w*(?:\s+Gen\s+\d+)?)\s+(?:assicura|offre|è)"),
+    ("Display", r"^(?:con (?:l['’]ampio |il |un ))?display ((?:(?:Super |Dynamic )?AMOLED|OLED|IPS LCD|LCD) da \d{1,2}(?:[.,]\d+)?\s*(?:[\"”″]|pollici))"),
+    ("Fotocamera principale", r"^(?:la )?fotocamera principale da (\d+\s*MP\b(?: con OIS\b)?)"),
+)
 
 
 def clean_ean(value) -> str:
@@ -296,6 +305,7 @@ def make_copy(product: dict) -> dict:
     description = re.sub(r"\bcaratteristiche (?:principali|tecniche)\s*:?", "\n", description, flags=re.I)
     description = re.sub(r"(?<=[a-z0-9])(?=(?:Compatibilità|Memoria|Velocità|Alimentazione|Dimensioni|"
                          r"Connettività|Peso|Interfaccia|Potenza|Colore|Modello|Materiale|Contenuto)\s*:)", "\n", description)
+    phone = title.lower().startswith(("smartphone", "cellulare", "telefono", "iphone", "apple iphone"))
     seen = {frozenset(re.findall(r"\w+", v.lower())) for v in (raw, title)}
     for chunk in re.split(r"[\n|•;]+|(?<=[.!?])\s*(?=[A-ZÀ-Ú])", description):
         line = " ".join(chunk.split()).strip(" -•")
@@ -304,6 +314,15 @@ def make_copy(product: dict) -> dict:
         if not words or words in seen or private(line) or line.lower().startswith("la sua caratteristica distintiva"):
             continue
         seen.add(words)
+        if _SLOGAN.search(line):
+            if phone:
+                # Keep the explicit fact, omitting supplier claims about performance.
+                for label, pattern in _PHONE_DETAILS:
+                    match = re.match(pattern, line, re.I)
+                    if match:
+                        add(label, match[1])
+                        break
+            continue
         key, sep, value = line.partition(":")
         if sep and key and len(key) <= 50 and len(value) <= 75 and len(key.split()) <= 6:
             add(key, value)
@@ -326,12 +345,12 @@ def make_copy(product: dict) -> dict:
         connectors = re.search(r"\b(\d+) connettori\b", title, re.I)
         if connectors:
             add("Numero di connettori", connectors[1])
-    if title.lower().startswith(("smartphone", "cellulare", "telefono", "iphone")):
+    if phone:
         memory = re.search(r"\b(?:\d+\+)?\d+\s*(?:GB|TB)\b", title, re.I)
         if memory and not any("memoria" in k for k in specs):
             add("Configurazione memoria", memory[0])
         network = re.search(r"\b[345]G\b", title, re.I)
-        if network:
+        if network and not any(network[0].lower() == spec["value"].lower() for spec in specs.values()):
             add("Rete mobile", network[0].upper())
         if re.search(r"\bdual[ -]?sim\b", title, re.I):
             add("SIM", "Dual SIM")

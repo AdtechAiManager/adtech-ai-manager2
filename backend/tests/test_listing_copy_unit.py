@@ -28,10 +28,28 @@ class ListingCopyTests(unittest.TestCase):
             self.assertIn(text, result["description"])
 
     def test_capsule_system_and_model_are_kept_without_inventing_accessories(self):
-        result = make_copy({"title": "MACCHINA DA CAFFE' A MODO MIO LAVAZZA JOLIE EVO BLACK", "brand": "LAVAZZA"})
+        result = make_copy({"title": "MACCHINA DA CAFFE' A MODO MIO LAVAZZA JOLIE EVO BLACK", "brand": "LAVAZZA",
+                            "description": "Elegante e compatta. Prepara un espresso o un caffè lungo. "
+                                           "Caratteristiche Jolie Evo. Gusta un vero espresso come al bar."})
+        self.assertEqual(result["details"], ["Prepara un espresso o un caffè lungo."])
         self.assertEqual(result["title"], "Macchina da caffè Lavazza A Modo Mio Jolie Evo Black")
         self.assertIn("A Modo Mio", result["intro"])
         self.assertNotIn("inclus", result["description"])
+
+    def test_phone_specifics_replace_advertising_without_duplicate_connectivity(self):
+        result = make_copy({
+            "title": "SMARTPHONE SAMSUNG A176 GALAXY A17 5G",
+            "aspects": {"Connettività": ["5G"]},
+            "description": "Entra nella nuova era della connettività. Naviga a velocità incredibile. "
+                           "Il processore Exynos 1330 assicura prestazioni fluide e reattive. "
+                           'Con l\'ampio display Super AMOLED da 6.7", ogni immagine è vivida e luminosa. '
+                           "La fotocamera principale da 50MP con OIS ti dà la libertà di scattare senza limiti.",
+        })
+        self.assertEqual(result["details"], [])
+        self.assertEqual(specs(result)["Processore"], "Exynos 1330")
+        self.assertEqual(specs(result)["Display"], 'Super AMOLED da 6.7"')
+        self.assertEqual(specs(result)["Fotocamera principale"], "50MP con OIS")
+        self.assertNotIn("Rete mobile", specs(result))
 
     def test_mouse_conflicting_colour_and_supplier_delimiters(self):
         result = make_copy({"title": "MOUSE OTTICO CORDLESS USB LOGITECH M185 SWIFT GREY 910-002238",
