@@ -248,9 +248,9 @@ export default function EbaySettings() {
                 Attiva le policy aziendali su eBay
               </Button>
             )}
-            {status?.connected && policies.locations && policies.locations.length === 0 && (
+            {status?.connected && (
               <div className="rounded-md bg-[#FFFBEB] border border-[#FDE68A] p-3 text-xs text-[#92400E] flex items-center justify-between gap-3">
-                <span>Nessun magazzino su eBay: serve per pubblicare.</span>
+                <a href="/api/ebay/location-manager" className="underline">Gestisci i magazzini visibili</a>
                 <Button data-testid="ebay-create-location" size="sm" variant="outline" onClick={() => setLocOpen(true)}>Crea magazzino</Button>
               </div>
             )}

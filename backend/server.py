@@ -27,6 +27,7 @@ load_dotenv(ROOT_DIR / ".env")
 import ebay  # noqa: E402  (reads env after load_dotenv)
 import notifier  # noqa: E402
 from auth import build_auth  # noqa: E402
+from location_management import build_location_management_router  # noqa: E402
 
 APP_URL = os.environ.get("APP_PUBLIC_URL", "")
 # -- Config --
@@ -1151,6 +1152,7 @@ async def cron_sync_stock(
 
 # -- Mount & middleware --
 app.include_router(auth_router)
+app.include_router(build_location_management_router(db, require_user))
 app.include_router(public_router)
 app.include_router(api_router)
 

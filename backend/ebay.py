@@ -183,6 +183,10 @@ async def list_policies(db) -> dict:
     try:
         locs = await api(db, "GET", f"{INVENTORY_API}/location?limit=100")
         out["locations"] = [{"id": loc["merchantLocationKey"], "name": loc.get("name") or loc["merchantLocationKey"]} for loc in locs.get("locations", [])]
+        visibility = await db.app_config.find_one({"key": "ebay_location_visibility"})
+        if visibility is not None:
+            allowed = set(visibility.get("value", []))
+            out["locations"] = [loc for loc in out["locations"] if loc["id"] in allowed]
     except EbayError as exc:
         out["locations"] = []
         out["errors"]["locations"] = str(exc)
