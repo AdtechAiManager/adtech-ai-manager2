@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
-import { api } from "@/lib/api";
+import { api, formatApiError } from "@/lib/api";
 import { Badge } from "@/components/ui/badge";
-import { ShoppingBag, RefreshCw } from "lucide-react";
+import { ShoppingBag, RefreshCw, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { AlertDialog, AlertDialogContent, AlertDialogHeader, AlertDialogTitle, AlertDialogDescription, AlertDialogFooter, AlertDialogCancel } from "@/components/ui/alert-dialog";
 import { toast } from "sonner";
 
 const STATUS = {
@@ -15,6 +16,8 @@ const STATUS = {
 export default function Listings() {
   const [listings, setListings] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [toEnd, setToEnd] = useState(null);
+  const [ending, setEnding] = useState(false);
 
   const load = async () => {
     const { data } = await api.get("/listings");
@@ -32,6 +35,23 @@ export default function Listings() {
     finally { setLoading(false); }
   };
 
+  const endListing = async () => {
+    if (!toEnd || ending) return;
+    setEnding(true);
+    try {
+      await api.post(`/products/${toEnd.product_id}/unpublish`);
+      setListings((rows) => rows.map((row) => row.id === toEnd.id
+        ? { ...row, status: "ENDED", error: null, last_synced_at: new Date().toISOString() }
+        : row));
+      toast.success(toEnd.mode === "live" ? "Inserzione terminata su eBay" : "Simulazione rimossa");
+      setToEnd(null);
+    } catch (error) {
+      toast.error(formatApiError(error, "Impossibile terminare l'inserzione. Riprova."));
+    } finally {
+      setEnding(false);
+    }
+  };
+
   return (
     <div className="space-y-6 max-w-[1500px]">
       <div className="flex items-start justify-between gap-6 flex-wrap">
@@ -39,7 +59,7 @@ export default function Listings() {
           <h2 className="font-heading text-3xl font-semibold tracking-tight">Inserzioni eBay</h2>
           <p className="text-[#6B7280] mt-1">Inserzioni pubblicate. Stock e prezzo sono allineati dal CSV fornitore ogni ora.</p>
         </div>
-        <Button data-testid="listings-resync" onClick={resync} disabled={loading} variant="outline">
+        <Button data-testid="listings-resync" onClick={resync} disabled={loading || ending} variant="outline">
           <RefreshCw className={`w-4 h-4 mr-2 ${loading ? "animate-spin" : ""}`} /> Risincronizza
         </Button>
       </div>
@@ -52,7 +72,7 @@ export default function Listings() {
             <p className="text-sm text-[#6B7280] mt-1">Pubblica prodotti dal catalogo per crearne.</p>
           </div>
         ) : (
-          <table className="w-full text-sm">
+          <div className="overflow-x-auto"><table className="w-full text-sm">
             <thead className="bg-[#F9FAFB] text-[#374151]">
               <tr>
                 <th className="px-4 py-3 text-left font-semibold">Item eBay</th>
@@ -63,6 +83,7 @@ export default function Listings() {
                 <th className="px-4 py-3 text-left font-semibold">Stato</th>
                 <th className="px-4 py-3 text-left font-semibold">Modalità</th>
                 <th className="px-4 py-3 text-left font-semibold">Ultimo sync</th>
+                <th className="px-4 py-3 text-right font-semibold">Azioni</th>
               </tr>
             </thead>
             <tbody>
@@ -85,13 +106,46 @@ export default function Listings() {
                       </span>
                     </td>
                     <td className="px-4 py-3 text-xs text-[#6B7280]">{new Date(l.last_synced_at).toLocaleString("it-IT")}</td>
+                    <td className="px-4 py-3 text-right">
+                      {l.status !== "ENDED" && (
+                        <Button data-testid={`listing-end-${l.id}`} variant="outline" size="sm"
+                          className="text-[#B91C1C] border-[#FECACA] hover:bg-[#FEF2F2] hover:text-[#991B1B]"
+                          disabled={ending || loading || !l.product_id} onClick={() => setToEnd(l)}
+                          aria-label={`${l.mode === "live" ? "Termina su eBay" : "Rimuovi simulazione"} ${l.title}`}>
+                          <Trash2 className="w-4 h-4" /> {l.mode === "live" ? "Termina su eBay" : "Rimuovi simulazione"}
+                        </Button>
+                      )}
+                    </td>
                   </tr>
                 );
               })}
             </tbody>
-          </table>
+          </table></div>
         )}
       </div>
+      <AlertDialog open={!!toEnd} onOpenChange={(open) => { if (!open && !ending) setToEnd(null); }}>
+        <AlertDialogContent className="max-w-[calc(100%-2rem)] sm:max-w-lg">
+          <AlertDialogHeader>
+            <AlertDialogTitle>{toEnd?.mode === "live" ? "Terminare l'inserzione su eBay?" : "Rimuovere la simulazione?"}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {toEnd?.mode === "live"
+                ? "L'inserzione non sarà più acquistabile su eBay. Il prodotto resterà nel catalogo."
+                : "La simulazione verrà segnata come terminata. Il prodotto resterà nel catalogo."}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <div className="rounded-md bg-[#F9FAFB] p-3 text-sm break-words">
+            <div className="font-semibold">{toEnd?.title}</div>
+            <div className="mt-1 text-xs text-[#6B7280]">SKU {toEnd?.sku} · Item eBay {toEnd?.ebay_item_id}</div>
+          </div>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={ending}>Annulla</AlertDialogCancel>
+            <Button data-testid="listing-end-confirm" onClick={endListing} disabled={ending}
+              className="bg-[#B91C1C] hover:bg-[#991B1B] text-white">
+              {ending ? "Operazione in corso…" : toEnd?.mode === "live" ? "Termina su eBay" : "Rimuovi simulazione"}
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

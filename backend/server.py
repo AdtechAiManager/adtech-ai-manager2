@@ -831,12 +831,18 @@ async def publish_one(product_id: str):
 @api_router.post("/products/{product_id}/unpublish")
 async def unpublish(product_id: str):
     listing = await db.listings.find_one({"product_id": product_id}, {"_id": 0})
-    if listing and listing.get("mode") == "live" and listing.get("offer_id"):
+    if not listing:
+        raise HTTPException(404, "Inserzione non trovata")
+    if listing.get("status") == "ENDED":
+        return {"ok": True}
+    if listing.get("mode") == "live":
+        if not listing.get("offer_id"):
+            raise HTTPException(409, "Manca il riferimento dell'offerta eBay. Impossibile confermare la chiusura dell'inserzione.")
         try:
             await ebay.withdraw(db, listing["offer_id"])
         except ebay.EbayError as exc:
             raise HTTPException(502, str(exc)) from exc
-    await db.listings.update_one({"product_id": product_id}, {"$set": {"status": "ENDED", "last_synced_at": now_iso()}})
+    await db.listings.update_one({"product_id": product_id}, {"$set": {"status": "ENDED", "error": None, "last_synced_at": now_iso()}})
     await db.products.update_one({"id": product_id}, {"$set": {"published": False}})
     await log_event("publish", "info", "Inserzione terminata", {"product_id": product_id})
     return {"ok": True}
@@ -885,7 +891,7 @@ async def _sync_listings() -> dict:
             live_items.append({"listing_id": lst["id"], "sku": prod["sku"], "offer_id": lst["offer_id"],
                                "quantity": prod["quantity"], "price": prod["price"]})
             continue
-        await db.listings.update_one({"id": lst["id"]}, {"$set": {
+        await db.listings.update_one({"id": lst["id"], "status": {"$ne": "ENDED"}}, {"$set": {
             "price": prod["price"], "quantity": prod["quantity"],
             "status": _stock_status(prod["quantity"]), "last_synced_at": now_iso()}})
         mock_count += 1
@@ -905,7 +911,7 @@ async def _sync_listings() -> dict:
                 live_ok += 1
             else:
                 live_err += 1
-            await db.listings.update_one({"id": it["listing_id"]}, {"$set": upd})
+            await db.listings.update_one({"id": it["listing_id"], "status": {"$ne": "ENDED"}}, {"$set": upd})
     return {"listings_mock": mock_count, "listings_live": live_ok, "listings_live_errors": live_err}
 
 
