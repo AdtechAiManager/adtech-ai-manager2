@@ -1,0 +1,171 @@
+import asyncio
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, Mock
+
+from fastapi import APIRouter, Depends, FastAPI, HTTPException
+import httpx
+
+from bulk_publication import build_bulk_publication_router
+import ebay
+
+
+def product(pid, **overrides):
+    return {"id": pid, "title": f"Prodotto {pid}", "sku": f"SKU-{pid}", "price": 18.9, "cost_price": 10,
+            "quantity": 3, "source_id": "csv", "image": "https://example.test/a.jpg", **overrides}
+
+
+def collection(rows):
+    def find(query, projection):
+        ids = query.get("id", {})
+        data = [row.copy() for row in rows
+                if ("$in" not in ids or row["id"] in ids["$in"]) and row.get("id") not in ids.get("$nin", [])]
+        return SimpleNamespace(to_list=AsyncMock(return_value=data))
+    return SimpleNamespace(find=Mock(side_effect=find), find_one=AsyncMock(return_value=None))
+
+
+class BulkTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.products = [product("1"), product("2")]
+        self.history = []
+        self.rule = {"id": "csv", "markup_pct": 80, "rounding": ".90"}
+        self.db = SimpleNamespace(products=collection(self.products), listings=collection(self.history),
+                                  csv_sources=collection([self.rule]))
+        self.db.csv_sources.find_one.return_value = self.rule
+
+        def claim(query, update, projection):
+            p = next(p for p in self.products if p["id"] == query["id"])
+            if p.get("bulk_pending") or p.get("published"):
+                return None
+            old = p.copy()
+            p.update(update["$set"])
+            return old
+
+        def release(query, update):
+            next(p for p in self.products if p["id"] == query["id"]).pop("bulk_pending")
+
+        self.db.products.find_one_and_update = AsyncMock(side_effect=claim)
+        self.db.products.update_one = AsyncMock(side_effect=release)
+        self.settings = {"condition": "NEW", "merchant_location_key": "Cava", "payment_policy_id": "private"}
+        self.context = AsyncMock(return_value=("live", self.settings))
+        self.publish = AsyncMock(return_value=SimpleNamespace(ebay_item_id="item-1"))
+        self.mark_error, self.log = AsyncMock(), AsyncMock()
+        self.signed_in = True
+
+        async def auth():
+            if not self.signed_in:
+                raise HTTPException(401)
+
+        app = FastAPI()
+        router = APIRouter(prefix="/api", dependencies=[Depends(auth)])
+        router.include_router(build_bulk_publication_router(
+            self.db, self.context, self.publish, self.mark_error, self.log,
+            lambda cost, markup, rounding: int(cost * (1 + markup / 100)) + .90, ["https://example.test/mock"],
+        ))
+        app.include_router(router)
+        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test/api/products/")
+        self.addAsyncCleanup(self.client.aclose)
+
+    async def review(self, *ids):
+        response = await self.client.post("bulk-preview", json={"product_ids": ids})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertNotIn("private", response.text)
+        self.assertEqual(response.json()["merchant_location_key"], "Cava")
+        return response.json()["items"]
+
+    async def submit(self, items):
+        payload = [{"id": row["id"], "snapshot": row["snapshot"]} for row in items]
+        response = await self.client.post("bulk-publish-new", json={"items": payload})
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()["results"]
+
+    async def test_authenticated_live_only_bounded_endpoints(self):
+        for path, key, value, limit in [("bulk-preview", "product_ids", "1", 2000),
+                                        ("bulk-publish-new", "items", {"id": "1", "snapshot": "x"}, 5)]:
+            self.signed_in = False
+            self.assertEqual((await self.client.post(path, json={key: [value]})).status_code, 401)
+            self.signed_in = True
+            self.assertEqual((await self.client.post(path, json={key: [value] * (limit + 1)})).status_code, 422)
+            self.context.return_value = ("mock", self.settings)
+            self.assertEqual((await self.client.post(path, json={key: [value]})).status_code, 409)
+            self.context.side_effect = HTTPException(400, "Manca magazzino")
+            self.assertEqual((await self.client.post(path, json={key: [value]})).status_code, 400)
+            self.context.side_effect = None
+        self.publish.assert_not_awaited()
+
+    async def test_read_only_review_preserves_order_and_checks_other_filters(self):
+        self.products.extend([product("3", quantity=0), product("4", price=0), product("5", price=19.9),
+                              product("6", image=""), product("7", image="https://example.test/mock"),
+                              product("8", published=True), product("9", title="Telefono Ricondizionato"),
+                              product("10", sku="sku-2"), product("11", title="A" * 80 + "1"),
+                              product("12", title="a" * 80 + "2"), product("13", price=float("nan"))])
+        ids = ["1", "missing", "1", "2", "3", "4", "5", "6", "7", "8", "9", "11", "13"]
+        rows = await self.review(*ids)
+        self.assertEqual([r["id"] for r in rows], ids)
+        self.assertTrue(rows[0]["snapshot"] and not rows[0]["reason"])
+        self.assertTrue(all(r["reason"] and not r["snapshot"] for r in rows[1:]))
+        self.assertEqual(self.db.products.find.call_count, 2)
+        self.db.products.find_one_and_update.assert_not_awaited()
+        self.db.products.update_one.assert_not_awaited()
+        self.publish.assert_not_awaited()
+        self.log.assert_not_awaited()
+
+    async def test_history_excludes_mock_ended_failed_and_same_sku_or_title(self):
+        for status, mode in [("ACTIVE", "mock"), ("ENDED", "live"), ("ERROR", "live")]:
+            self.history[:] = [dict(product("1"), product_id="1", status=status, mode=mode)]
+            self.assertTrue((await self.review("1"))[0]["reason"])
+        self.history[:] = [dict(product("old", sku="SKU-1", title="Prodotto 2"), product_id="old")]
+        self.assertTrue(all(r["reason"] for r in await self.review("1", "2")))
+
+    async def test_abbreviated_supplier_category_does_not_sell_refurbished_as_new(self):
+        self.products[0]["category"] = "325-CELLULARI RICOND"
+        self.assertIn("ricondizionato", (await self.review("1"))[0]["reason"])
+        self.settings["condition"] = "SELLER_REFURBISHED"
+        self.assertTrue((await self.review("1"))[0]["snapshot"])
+
+    async def test_changed_stock_price_settings_or_rule_skip_publication(self):
+        for target, changes in [(self.products[0], {"quantity": 1}), (self.products[0], {"price": 25}),
+                                (self.settings, {"payment_policy_id": "new"}), (self.rule, {"markup_pct": 85})]:
+            rows = await self.review("1")
+            original = target.copy()
+            target.update(changes)
+            self.assertEqual((await self.submit(rows))[0]["status"], "skipped")
+            target.update(original)
+        self.publish.assert_not_awaited()
+
+    async def test_mixed_results_and_no_duplicate_attempt(self):
+        rows = await self.review("2", "1")
+        self.publish.side_effect = [ebay.EbayError("Categoria mancante"), SimpleNamespace(ebay_item_id="item-1")]
+        results = await self.submit([*rows, rows[1]])
+        self.assertEqual([r["status"] for r in results], ["error", "published", "skipped"])
+        self.assertEqual(results[1]["item_id"], "item-1")
+        self.assertEqual(self.publish.await_count, 2)
+        self.mark_error.assert_awaited_once()
+        self.log.assert_awaited_once()
+        self.assertFalse(any("bulk_pending" in p for p in self.products))
+
+    async def test_rechecks_during_the_batch(self):
+        rows = await self.review("1", "2")
+        async def publish(*args):
+            self.products[1]["quantity"] = 0
+            return SimpleNamespace(ebay_item_id="ok")
+        self.publish.side_effect = publish
+        self.assertEqual([r["status"] for r in await self.submit(rows)], ["published", "skipped"])
+        self.publish.assert_awaited_once()
+
+    async def test_overlapping_submissions_are_blocked(self):
+        rows = await self.review("1")
+        entered, finish = asyncio.Event(), asyncio.Event()
+        async def publish(*args):
+            entered.set()
+            await finish.wait()
+            return SimpleNamespace(ebay_item_id="ok")
+        self.publish.side_effect = publish
+        first = asyncio.create_task(self.submit(rows))
+        await asyncio.wait_for(entered.wait(), 2)
+        try:
+            self.assertEqual((await self.submit(rows))[0]["status"], "skipped")
+        finally:
+            finish.set()
+        self.assertEqual((await first)[0]["status"], "published")
+        self.publish.assert_awaited_once()
