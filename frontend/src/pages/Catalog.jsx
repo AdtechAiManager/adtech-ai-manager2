@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
-import { Search, Upload, PackageX, Wand2 } from "lucide-react";
+import { Search, PackageX, Wand2 } from "lucide-react";
 import { toast } from "sonner";
 import { CatalogFilters } from "@/components/CatalogFilters";
 import { AspectFillDialog } from "@/components/AspectFillDialog";
@@ -18,7 +18,6 @@ export default function Catalog() {
   const [selected, setSelected] = useState(new Set());
   const [q, setQ] = useState("");
   const [page, setPage] = useState(0);
-  const [busy, setBusy] = useState(false);
   const [filters, setFilters] = useState({ category: "", brand: "", available: false });
   const [suggest, setSuggest] = useState({});
   const [suggesting, setSuggesting] = useState(false);
@@ -91,23 +90,12 @@ export default function Catalog() {
     }
     setSelected(next);
   };
-  const publish = async () => {
-    if (selected.size !== 1 || bulkScope.length !== 1 || busy) return;
-    const product = bulkScope[0];
-    if (!window.confirm(`Pubblicare su eBay questo prodotto?\n\n${product.title}\nSKU ${product.sku} · € ${product.price.toFixed(2)} · Quantità ${product.quantity}`)) return;
-    setBusy(true);
-    try {
-      const { data } = await api.post("/products/bulk-publish", { product_ids: Array.from(selected) });
-      const label = data.mode === "live" ? "eBay" : "eBay (MOCK)";
-      if (data.published) toast.success(`Pubblicati ${data.published} prodotti su ${label}`);
-      if (data.errors?.length) toast.error(`${data.errors.length} errori: ${data.errors[0].sku} — ${data.errors[0].error.slice(0, 220)}`, { duration: 12000 });
-      setSelected(new Set());
-      load();
-    } catch (e) {
-      toast.error(e?.response?.data?.detail || "Errore pubblicazione");
-    } finally {
-      setBusy(false);
-    }
+  const refreshCatalog = async () => {
+    try { await load(); } catch { toast.error("Ricarica il catalogo per aggiornare gli stati."); }
+  };
+  const afterPublication = () => {
+    setSelected(new Set());
+    return refreshCatalog();
   };
 
   return (
@@ -115,13 +103,9 @@ export default function Catalog() {
       <div className="flex items-start justify-between gap-4 flex-wrap">
         <div>
           <h2 className="font-heading text-3xl font-semibold tracking-tight">Catalogo prodotti</h2>
-          <p className="text-[#6B7280] mt-1">Seleziona i prodotti e usa “Carica in massa” per scegliere quali pubblicare su eBay.</p>
+          <p className="text-[#6B7280] mt-1">Controlla la bozza di un articolo o seleziona più prodotti per prepararli insieme.</p>
         </div>
-        <BulkUpload products={bulkScope} disabled={busy || suggesting}
-          onFinished={async () => {
-            setSelected(new Set());
-            try { await load(); } catch { toast.error("Ricarica il catalogo per aggiornare gli stati."); }
-          }} />
+        <BulkUpload products={bulkScope} disabled={suggesting} onFinished={afterPublication} onSaved={refreshCatalog} />
       </div>
       <div className="flex items-center justify-between gap-3 flex-wrap">
         <div className="relative w-full sm:w-[260px]">
@@ -129,14 +113,9 @@ export default function Catalog() {
           <Input data-testid="cat-search" placeholder="Cerca SKU o titolo…" value={q} onChange={(e) => { setQ(e.target.value); setPage(0); }} className="pl-9 w-full" />
         </div>
         <div className="flex flex-wrap gap-3 items-center">
-          <Button data-testid="cat-suggest" variant="outline" disabled={!bulkScope.length || suggesting || busy} onClick={findCategories}>
+          <Button data-testid="cat-suggest" variant="outline" disabled={!bulkScope.length || suggesting} onClick={findCategories}>
             <Wand2 className={`w-4 h-4 mr-2 ${suggesting ? "animate-pulse" : ""}`} /> {suggesting ? "Cerco…" : "Trova categorie eBay"}
           </Button>
-          {selected.size === 1 && bulkScope.length === 1 && (
-            <Button data-testid="cat-publish" variant="outline" disabled={busy || suggesting} onClick={publish}>
-              <Upload className="w-4 h-4" /> Pubblica singolo
-            </Button>
-          )}
         </div>
       </div>
 
@@ -193,6 +172,9 @@ export default function Catalog() {
                         <div className="min-w-0">
                           <div className="font-semibold truncate max-w-[340px]">{p.title}</div>
                           {(p.category || p.brand) && <div className="text-xs text-[#6B7280] truncate">{[p.brand, p.category].filter(Boolean).join(" · ")}</div>}
+                          {!p.published && (
+                            <BulkUpload single products={[p]} disabled={suggesting} onFinished={refreshCatalog} onSaved={refreshCatalog} />
+                          )}
                         </div>
                       </div>
                     </td>
@@ -200,7 +182,7 @@ export default function Catalog() {
                     <td data-testid={`cat-ebay-category-${p.id}`} className="px-4 py-3 text-xs max-w-[220px]">
                       {p.ebay_category_id ? (
                         <div className="truncate"><span className="font-semibold">{p.ebay_category_name || "Categoria"}</span> <span className="font-mono text-[#6B7280]">#{p.ebay_category_id}</span></div>
-                      ) : <span className="text-[#9CA3AF]">automatica alla pubblicazione</span>}
+                      ) : <span className="text-[#9CA3AF]">automatica in anteprima</span>}
                       {p.ebay_category_id && !(suggest[p.id]?.alternatives?.length > 1) && (
                         <button data-testid={`cat-change-${p.id}`} onClick={() => refreshOne(p.id, true)} className="text-[#0053A0] hover:underline">Cambia categoria</button>
                       )}
@@ -215,8 +197,8 @@ export default function Catalog() {
                           <button data-testid={`cat-fill-${p.id}`} onClick={() => setFillFor(p)} className="shrink-0 font-semibold text-[#0053A0] hover:underline">Compila</button>
                         </div>
                       )}
-                      {suggest[p.id] && !suggest[p.id].error && !suggest[p.id].missing_aspects?.length && (
-                        <div data-testid={`cat-ready-${p.id}`} className="text-[#047857] font-semibold">Pronto per eBay</div>
+                      {suggest[p.id]?.ebay_category_id && !suggest[p.id].error && !suggest[p.id].missing_aspects?.length && (
+                        <div data-testid={`cat-ready-${p.id}`} className="text-[#047857] font-semibold">Campi obbligatori compilati</div>
                       )}
                       {suggest[p.id]?.error && <div className="text-[#B91C1C] truncate" title={suggest[p.id].error}>{suggest[p.id].error}</div>}
                     </td>
