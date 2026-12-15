@@ -44,7 +44,10 @@ def _key(value):
 def _snapshot(product, source, settings, draft, previous):
     # A stock refresh with identical values does not invalidate a review.
     sale = {k: v for k, v in product.items() if k != "updated_at"}
-    data = json.dumps([sale, source, settings, draft, previous], sort_keys=True, separators=(",", ":"))
+    # Search volumes and lookup messages are informational. The full set of
+    # actual values, description and all sale inputs still have to match.
+    content = {k: v for k, v in draft.items() if k not in {"specifics", "manufacturer"}}
+    data = json.dumps([sale, source, settings, content, previous], sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(data.encode()).hexdigest()
 
 
@@ -155,13 +158,11 @@ def build_bulk_publication_router(db, publish_context, publish_one, mark_error, 
                 "snapshot": "", "reason": reason,
             })
             if single and reason and p and not p.get("published"):
-                # Let the seller proofread an out-of-stock item without enabling a sale.
-                copy = make_copy(p)
-                items[-1].update(title=copy["title"], draft={
-                    "title": copy["title"], "description": copy["description"], "warnings": copy["warnings"],
-                    "category_id": p.get("ebay_category_id", ""), "category_name": p.get("ebay_category_name", ""),
-                    "image": p["image"] if _valid_photo(p.get("image", ""), mock_images) else "",
-                })
+                # Show specifications even when a price or stock check prevents a sale.
+                proof = await prepare_listing(p, settings)
+                if not _valid_photo(p.get("image", ""), mock_images):
+                    proof["image"] = ""
+                items[-1].update(title=proof["title"], draft=proof)
         await asyncio.gather(*(enrich(item) for item in items if not item["reason"]))
         final_titles = Counter(_key(h["title"][:80]) for h in history)
         final_titles.update(_key(item["title"]) for item in items if item["snapshot"])

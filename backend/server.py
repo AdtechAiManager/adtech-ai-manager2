@@ -28,6 +28,7 @@ import ebay  # noqa: E402  (reads env after load_dotenv)
 import notifier  # noqa: E402
 from auth import build_auth  # noqa: E402
 from bulk_publication import build_bulk_publication_router  # noqa: E402
+from catalog_fields import additional_fields  # noqa: E402
 from listing_draft import listing_product, prepare_listing  # noqa: E402
 from location_management import build_location_management_router  # noqa: E402
 
@@ -320,6 +321,7 @@ def apply_mapping(row: dict, src: "CsvSource", idx: int) -> dict:
 
     return {
         "sku": g(mapping.sku) or f"SKU-{idx+1:05d}",
+        **additional_fields(row, mapping.model_dump()),
         "title": g(mapping.title) or f"Prodotto {idx+1}",
         "cost_price": to_float(g(mapping.price)),
         "price": apply_pricing(to_float(g(mapping.price)), src.markup_pct, src.rounding),
@@ -506,7 +508,8 @@ async def _import_source(source_id: str) -> dict:
             updated += 1
         else:
             prod = Product(source_id=src.id, **mapped)
-            await db.products.insert_one(prod.model_dump())
+            await db.products.insert_one({**prod.model_dump(), "csv_fields": mapped["csv_fields"],
+                                          "manufacturer_url": mapped["manufacturer_url"]})
             imported += 1
 
     await db.csv_sources.update_one(
@@ -587,7 +590,7 @@ async def list_products(source_id: Optional[str] = None, published: Optional[boo
         q["source_id"] = source_id
     if published is not None:
         q["published"] = published
-    docs = await db.products.find(q, {"_id": 0}).sort("updated_at", -1).to_list(2000)
+    docs = await db.products.find(q, {"_id": 0, "csv_fields": 0, "manufacturer_url": 0}).sort("updated_at", -1).to_list(2000)
     return [Product(**d) for d in docs]
 
 
@@ -1082,7 +1085,10 @@ async def ebay_category_suggest(q: str = Query(..., min_length=2, max_length=100
 @api_router.get("/ebay/aspects")
 async def ebay_aspects(category_id: str = Query(..., pattern=r"^\d{1,12}$")):
     try:
-        return await ebay.category_aspects(category_id)
+        # Mapping only presents a short list of suggestions. The draft checks
+        # every option, including conditional values and less common models.
+        return [{**{k: v for k, v in a.items() if k != "dependencies"}, "values": a["values"][:300]}
+                for a in await ebay.aspects_cached(category_id)]
     except ebay.EbayError as exc:
         raise HTTPException(502, str(exc)) from exc
 

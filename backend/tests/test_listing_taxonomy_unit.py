@@ -19,6 +19,7 @@ class PrepareTaxonomyTests(unittest.IsolatedAsyncioTestCase):
         taxonomy._CATEGORY_CACHE.clear()
         self.addCleanup(taxonomy._CATEGORY_CACHE.clear)
         self.suggest = self.enterContext(patch.object(ebay, "suggest_categories", return_value=[]))
+        self.official = self.enterContext(patch.object(taxonomy, "lookup_official", return_value={"status": "no_match", "url": ""}))
         self.best = self.enterContext(patch.object(ebay, "best_categories", return_value=[]))
         self.aspects = self.enterContext(patch.object(ebay, "aspects_cached", return_value=[]))
 
@@ -81,6 +82,9 @@ class PrepareTaxonomyTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["issues"])
         self.assertEqual(result["category_id"], "11")
         self.assertEqual(result["suggested_category"], self.suggest.return_value[3])
+        selected = await taxonomy.prepare_taxonomy({**product, "ebay_category_id": "156775"}, {})
+        self.assertFalse(selected["issues"])
+        self.assertEqual(selected["category_name"], "Macchine espresso a cialde, capsule")
 
     async def test_capsule_machine_cannot_fall_back_to_filter_coffee_or_consumables(self):
         self.suggest.return_value = [{"id": "184665", "name": "Macchine da caffè americano"},
