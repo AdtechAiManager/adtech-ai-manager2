@@ -1,5 +1,5 @@
 import { useId, useState } from "react";
-import { ChevronDown, ImageOff } from "lucide-react";
+import { ChevronDown, ExternalLink, ImageOff, TrendingUp } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -9,6 +9,113 @@ const descriptionPage = html => `<!doctype html><html lang="it"><head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <style>body{background:white;margin:8px;overflow-wrap:anywhere}</style></head><body>${html}</body></html>`;
+
+const sources = { mixed: "File CSV e produttore", csv: "File CSV", manual: "Inserimento manuale", manufacturer: "Produttore" };
+const manufacturerStatus = {
+  found: "Scheda ufficiale trovata.",
+  no_match: "Nessuna scheda ufficiale corrisponde al prodotto.",
+  unknown_brand: "Marca non riconosciuta per la ricerca sul sito ufficiale.",
+  unavailable: "Verifica sul sito del produttore non disponibile.",
+  not_needed: "Ricerca sul sito del produttore non necessaria.",
+  missing_id: "Manca il codice prodotto per cercare la scheda ufficiale.",
+};
+
+function ManufacturerSource({ manufacturer }) {
+  if (!manufacturer) return null;
+  const { status, url } = manufacturer;
+  if (status === "found" && /^https:\/\//i.test(url)) {
+    try {
+      const link = new URL(url);
+      if (!link.username && !link.password) {
+        return (
+          <a href={link.href} rel="noopener noreferrer" target="_blank"
+            className="inline-flex max-w-full items-center gap-1 text-xs font-medium text-[#0053A0] underline underline-offset-2">
+            <span>Scheda ufficiale · {link.hostname}</span>
+            <ExternalLink aria-hidden="true" size={13} className="shrink-0" />
+            <span className="sr-only">Si apre in una nuova scheda</span>
+          </a>
+        );
+      }
+    } catch { /* Keep the lookup status visible if the link is malformed. */ }
+  }
+  return <p className="text-xs text-gray-600">{manufacturerStatus[status]}</p>;
+}
+
+export function AspectPriority({ aspect }) {
+  const count = aspect?.search_count;
+  if (Number.isFinite(count) && count > 0) {
+    return (
+      <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-800">
+        <TrendingUp aria-hidden="true" size={13} className="shrink-0" />
+        Di tendenza · {count.toLocaleString("it-IT")} {count === 1 ? "ricerca" : "ricerche"}
+      </span>
+    );
+  }
+  return aspect?.usage === "RECOMMENDED" && !aspect.required
+    ? <span className="text-xs text-[#0053A0]">Consigliata</span> : null;
+}
+
+function DraftSpecifics({ draft }) {
+  const { aspects = {}, specifics = [], manufacturer } = draft;
+  const rows = new Map(specifics.map(field => [field.name, field]));
+  // Keep supplier fields available even if eBay returned no metadata for them.
+  for (const name of Object.keys(aspects)) {
+    if (!rows.has(name)) rows.set(name, { name });
+  }
+  const filled = [];
+  const optional = [];
+  for (const field of rows.values()) {
+    const values = aspects[field.name];
+    if (Array.isArray(values) && values.length) filled.push({ ...field, values });
+    else if (!field.required) optional.push(field);
+  }
+  if (!filled.length && !optional.length && !manufacturer) return null;
+  return (
+    <section className="min-w-0 space-y-2">
+      <h4 className="font-semibold">Caratteristiche eBay</h4>
+      {specifics.length > 0 && (
+        <p className="text-xs text-gray-600">
+          {filled.length} di {rows.size} compilate
+          {specifics.some(field => Number.isFinite(field.search_count))
+            ? " · Ricerche eBay negli ultimi 30 giorni"
+            : " · eBay non ha comunicato i volumi di ricerca per questa categoria."}
+        </p>
+      )}
+      <ManufacturerSource manufacturer={manufacturer} />
+      {filled.length > 0 && (
+        <dl className="divide-y border-y">
+          {filled.map(field => (
+            <div key={field.name} className="grid grid-cols-2 items-start gap-3 py-2">
+              <dt className="flex flex-col items-start gap-0.5 text-gray-700">
+                {field.name}
+                <AspectPriority aspect={field} />
+              </dt>
+              <dd className="font-medium">
+                {field.values.join(", ")}
+                <span className="block text-xs font-normal text-gray-600">
+                  {sources[field.source] || "Fonte non indicata"}
+                </span>
+              </dd>
+            </div>
+          ))}
+        </dl>
+      )}
+      {optional.length > 0 && (
+        <details className="rounded-md bg-gray-50 px-3 py-2 text-xs">
+          <summary className="cursor-pointer font-semibold text-[#0053A0]">Facoltative non trovate ({optional.length})</summary>
+          <p className="my-2 text-gray-600">Questi campi non bloccano la pubblicazione.</p>
+          <ul className="divide-y">
+            {optional.map(field => (
+              <li key={field.name} className="flex flex-wrap items-center justify-between gap-1 py-1">
+                {field.name}<AspectPriority aspect={field} />
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </section>
+  );
+}
 
 function ProductPhoto({ item, expanded, onPhotoReady, onPhotoError }) {
   const [unavailable, setUnavailable] = useState(false);
@@ -49,7 +156,10 @@ function MissingAspects({ item, expanded, fixing, onFix }) {
           const choices = options.map(v => <option key={v} value={v}>{v}</option>);
           return (
             <div key={name} className="min-w-0">
-              <label htmlFor={id} className="mb-1 block text-xs font-medium">{name}</label>
+              <div className="mb-1 flex flex-wrap items-center gap-1">
+                <label htmlFor={id} className="text-xs font-medium">{name}</label>
+                <AspectPriority aspect={item.draft.specifics?.find(field => field.name === name)} />
+              </div>
               {mode === "SELECTION_ONLY" ? (
                 <select {...control} className="h-9 w-full rounded-md border bg-white px-2 text-sm">
                   <option value="">Scegli un valore</option>
@@ -77,7 +187,7 @@ export function ListingDraft({ item, onFix, fixing, expanded, onExpand, onPhotoE
   const { draft, id } = item;
   if (!draft) return null;
   const { title, category_id, category_name, suggested_category: suggestion, missing_detail: fields = [],
-    warnings = [], image, description, aspects = {} } = draft;
+    warnings = [], image, description } = draft;
   const length = Array.from(title || "").length;
   return (
     <div className="mt-2 min-w-0 text-sm [overflow-wrap:anywhere]">
@@ -124,16 +234,7 @@ export function ListingDraft({ item, onFix, fixing, expanded, onExpand, onPhotoE
           <>
             {description && <iframe title={`Descrizione eBay di ${item.sku}`} sandbox="" referrerPolicy="no-referrer"
               className="h-80 w-full rounded-md border bg-white" srcDoc={descriptionPage(description)} />}
-            {Object.keys(aspects).length > 0 && (
-              <div>
-                <strong>Caratteristiche eBay</strong>
-                <dl className="mt-1 grid grid-cols-[2fr_3fr] gap-x-3 gap-y-1">
-                  {Object.entries(aspects).map(([name, values]) => (
-                    <div className="contents" key={name}><dt className="text-gray-600">{name}</dt><dd>{values.join(", ")}</dd></div>
-                  ))}
-                </dl>
-              </div>
-            )}
+            <DraftSpecifics draft={draft} />
           </>
         )}
       </div>

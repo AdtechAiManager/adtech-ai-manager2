@@ -29,7 +29,7 @@ async def prepare_listing(product: dict, settings: dict) -> dict:
         row[field] = attrs
 
     try:
-        taxonomy = await asyncio.wait_for(prepare_taxonomy(row, settings), timeout=18)
+        taxonomy = await asyncio.wait_for(prepare_taxonomy(row, settings), timeout=27)
     except (ebay.EbayError, httpx.HTTPError, asyncio.TimeoutError):
         taxonomy = {
             "category_id": "", "category_name": "", "aspects": {**row["aspects"], **row["extra_aspects"]},
@@ -49,7 +49,7 @@ async def prepare_listing(product: dict, settings: dict) -> dict:
     return {
         **taxonomy, "title": copy["title"], "description": copy["description"],
         "ean": ean, "mpn": mpn, "warnings": list(dict.fromkeys(warnings)),
-        "image": product["image"].replace("http://", "https://", 1) if product["image"].startswith("http://") else product["image"],
+        "image": product.get("image", "").replace("http://", "https://", 1) if product.get("image", "").startswith("http://") else product.get("image", ""),
     }
 
 

@@ -27,6 +27,7 @@ def collection(rows):
 class BulkTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         # No network access: category lookups and all subsequent eBay calls are mocked.
+        self.official = self.enterContext(patch("listing_taxonomy.lookup_official", return_value={"status": "no_match", "url": ""}))
         self.categories = self.enterContext(patch.object(ebay, "best_categories", return_value=[
             {"id": "123", "name": "Articoli"}
         ]))
@@ -240,6 +241,29 @@ class BulkTests(unittest.IsolatedAsyncioTestCase):
         rows = await self.review("2")
         self.products[1]["description"] = "Una nuova descrizione."
         self.assertEqual((await self.submit(rows))[0]["status"], "skipped")
+        self.publish.assert_not_awaited()
+
+    async def test_changed_official_spec_requires_a_new_review_but_demand_is_informational(self):
+        self.attrs.return_value = [{"name": "Materiale", "required": False, "search_count": 45}]
+        self.official.return_value = {"status": "found", "url": "https://example.test/a",
+                                      "facts": {"Materiale": ["Acciaio"]}}
+        rows = await self.review("1")
+        self.assertEqual(rows[0]["draft"]["aspects"]["Materiale"], ["Acciaio"])
+        self.attrs.return_value[0]["search_count"] = 48
+        self.assertEqual((await self.review("1"))[0]["snapshot"], rows[0]["snapshot"])
+        self.official.return_value["facts"]["Materiale"] = ["Legno"]
+        self.assertEqual((await self.submit(rows))[0]["status"], "skipped")
+        self.publish.assert_not_awaited()
+
+    async def test_out_of_stock_single_can_read_specs_without_a_publication_snapshot(self):
+        self.attrs.return_value = [{"name": "Peso", "required": False}]
+        self.products[0].update(quantity=0, csv_fields={"Peso": "180 g"})
+        response = await self.client.post("bulk-preview", json={"product_ids": ["1"], "single": True})
+        row = response.json()["items"][0]
+        self.assertEqual(row["reason"], "Esaurito")
+        self.assertFalse(row["snapshot"])
+        self.assertEqual(row["draft"]["aspects"]["Peso"], ["180 g"])
+        self.official.assert_not_awaited()
         self.publish.assert_not_awaited()
 
     async def test_taxonomy_error_does_not_expose_details_or_allow_submission(self):

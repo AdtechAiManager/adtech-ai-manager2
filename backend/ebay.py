@@ -339,6 +339,8 @@ async def aspects_cached(category_id: str) -> list[dict]:
     if hit and hit[0] > time.time():
         return hit[1]
     data = await category_aspects(category_id)
+    if category_id not in _aspects_cache and len(_aspects_cache) >= 64:
+        _aspects_cache.pop(next(iter(_aspects_cache)))
     _aspects_cache[category_id] = (time.time() + 6 * 3600, data)
     return data
 
@@ -416,12 +418,29 @@ async def category_aspects(category_id: str) -> list[dict]:
     out = []
     for a in data.get("aspects", []):
         c = a.get("aspectConstraint", {})
+        # eBay grants Buyer Demand Data separately. Missing data is not zero
+        # searches and RECOMMENDED alone is not a measure of demand.
+        count = (a.get("relevanceIndicator") or {}).get("searchCount")
+        allowed, dependencies = [], {}
+        for raw in a.get("aspectValues", []):
+            value = raw["localizedValue"]
+            allowed.append(value)
+            if raw.get("valueConstraints"):
+                dependencies[value] = [
+                    (rule["applicableForLocalizedAspectName"], rule["applicableForLocalizedAspectValues"])
+                    for rule in raw["valueConstraints"]
+                ]
         out.append({
             "name": a["localizedAspectName"],
             "required": bool(c.get("aspectRequired")),
             "usage": c.get("aspectUsage", "OPTIONAL"),
             "mode": c.get("aspectMode", "FREE_TEXT"),
-            "values": [v["localizedValue"] for v in a.get("aspectValues", [])[:300]],
+            "search_count": count if type(count) is int and count >= 0 else None,
+            "cardinality": c.get("itemToAspectCardinality", "SINGLE"),
+            "max_length": c.get("aspectMaxLength") or 65,
+            "data_type": c.get("aspectDataType", "STRING"),
+            "values": allowed,
+            "dependencies": dependencies,
         })
-    out.sort(key=lambda x: (not x["required"], x["usage"] != "RECOMMENDED"))
+    out.sort(key=lambda x: (not x["required"], -(x["search_count"] or 0), x["usage"] != "RECOMMENDED"))
     return out

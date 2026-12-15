@@ -3,7 +3,9 @@ import re
 import time
 
 import ebay
-from listing_copy import colors, plain_text
+from listing_copy import colors
+from official_sites import lookup_official
+from specifics_facts import facts_from_catalog, match_facts
 
 
 def _norm(value):
@@ -71,10 +73,15 @@ async def _category(product, settings, result):
         options = [c for c in options if re.search(pattern, _norm(c["name"]))]
     else:
         options = await ebay.best_categories(title, product.get("brand", ""))
+    if selected and not name:
+        verified = next((c for c in options if str(c["id"]) == selected and not conflict(c["name"])), None)
+        if verified:
+            result["category_name"] = verified["name"]
+            return
     best = next((c for c in options if str(c["id"]).isdigit() and str(c["id"]) != selected
                  and not conflict(c["name"])), None)
     if selected:
-        result["issues"].append(f"Verifica la categoria «{name}», incoerente con il prodotto.")
+        result["issues"].append(f"Verifica la categoria «{name or selected}», incoerente con il prodotto.")
         if best:
             result["suggested_category"] = {"id": str(best["id"]), "name": best["name"]}
     elif best:
@@ -88,18 +95,6 @@ async def _category(product, settings, result):
 def _one(values):
     distinct = {v for v in values if v}
     return distinct.pop() if len(distinct) == 1 else ""
-
-
-def _fields(description):
-    """Keep labelled technical facts separate from free prose and supplier HTML."""
-    fields = {}
-    for line in plain_text(description).splitlines():
-        key, sep, value = line.partition(":")
-        if sep and re.fullmatch(r"[\w\s.,+()/&'-]{1,65}", value.strip()) and not re.search(
-            r"//|\b(?:www|fornitore|stock|prezzo|codice articolo|sku|power\s?tech)\b", value, re.I
-        ):
-            fields.setdefault(_norm(key), set()).add(value.strip())
-    return fields
 
 
 def _capacity(title, *, ram=False):
@@ -141,7 +136,7 @@ def _phone_model(title, brand):
     return model if len(model) <= 65 and re.search(r"[a-z]", model, re.I) else ""
 
 
-def _candidate(name, values, product, color, fields):
+def _candidate(name, values, product, color):
     key = _norm(name)
     title = product["title"]
     if key in {"marca", "brand"}:
@@ -158,9 +153,6 @@ def _candidate(name, values, product, color, fields):
         unit = {"potenza": "W", "tensione": "V", "capacità della batteria": "mAh"}[key]
         return _one(re.findall(rf"(?<![\w.,])\d+(?:[.,]\d+)?\s*{unit}\b", title, re.I))
     if key in {"modello", "tipo", "formato", "interfaccia", "connettività"}:
-        labelled = _one(fields.get(key, ()))
-        if labelled:
-            return labelled
         # A value for the model or type must not come from another device in a compatibility list.
         if re.search(r"\b(?:per|for|compatibile|cover|custodia|ricambio)\b", title, re.I):
             return ""
@@ -170,7 +162,7 @@ def _candidate(name, values, product, color, fields):
             token = _norm(value)
             if key == "modello" and product.get("brand"):
                 token = token.removeprefix(_norm(product["brand"]) + " ")
-            if len(token) < 2:
+            if len(token) < 2 or token not in phrase:
                 continue
             match = re.search(rf"(?<!\w){re.escape(token)}(?!\w)", phrase)
             if not match:
@@ -190,6 +182,65 @@ def _candidate(name, values, product, color, fields):
     return ""
 
 
+def _accepted(attr, candidates):
+    """Use exact eBay spelling, cardinality and field limits. Never truncate codes."""
+    values = attr.get("values", [])
+    accepted = []
+    for value in candidates:
+        if not value:
+            continue
+        choice = next((v for v in values if _norm(v) == _norm(value)), None)
+        if not choice and attr.get("mode") == "SELECTION_ONLY":
+            continue
+        value = choice or value.strip()
+        if not value or len(value) > attr.get("max_length", 65):
+            continue
+        if not choice and attr.get("data_type") == "NUMBER" and not re.fullmatch(r"-?\d+(?:[.,]\d+)?", value):
+            continue
+        if value not in accepted:
+            accepted.append(value)
+    if len(accepted) > 1 and attr.get("cardinality") != "MULTI":
+        return []
+    return accepted[:30]
+
+
+def _permitted(attr, value, aspects):
+    for parent, options in attr.get("dependencies", {}).get(value, []):
+        if not set(options).intersection(aspects.get(parent, [])):
+            return False
+    return True
+
+
+def _memory_mismatch(title, name, candidates):
+    key = _norm(name)
+    if key in {"ram", "memoria ram", "dimensioni ram", "dimensione ram"}:
+        stated = _capacity(title, ram=True)
+    elif key in {"capacità di memorizzazione", "capacità di archiviazione", "memoria interna"}:
+        stated = _capacity(title)
+    else:
+        return False
+    return bool(stated and any(_norm(v) != _norm(stated) for v in candidates if v))
+
+
+def _remove_invalid(attrs, aspects):
+    # A conditional option may depend on another option, regardless of demand order.
+    while True:
+        changed = False
+        for attr in attrs:
+            name = attr["name"]
+            if name not in aspects or not attr.get("dependencies"):
+                continue
+            valid = [v for v in aspects[name] if _permitted(attr, v, aspects)]
+            if valid != aspects[name]:
+                changed = True
+                if valid:
+                    aspects[name] = valid
+                else:
+                    del aspects[name]
+        if not changed:
+            break
+
+
 async def prepare_taxonomy(product: dict, settings: dict) -> dict:
     """Resolve a draft without editing the product. Taxonomy transport errors propagate to the caller."""
     aspects = {**(product.get("aspects") or {}), **(product.get("extra_aspects") or {})}
@@ -198,10 +249,10 @@ async def prepare_taxonomy(product: dict, settings: dict) -> dict:
     await _category(product, settings, result)
     if result["issues"]:
         return result
-    fields = _fields(product.get("description") or "")
+    facts = facts_from_catalog(product)
     title_colors = colors(product["title"])
     given = colors(" ".join(aspects.get("Colore", [])))
-    from_csv = colors(" ".join(fields.get("colore", ())))
+    from_csv = colors(" ".join(match_facts("Colore", facts, {})))
     confirmed = bool((product.get("extra_aspects") or {}).get("Colore")) and given == title_colors
     color_conflict = not confirmed and len(title_colors) == 1 and any(
         values and values.isdisjoint(title_colors) for values in (given, from_csv)
@@ -210,25 +261,80 @@ async def prepare_taxonomy(product: dict, settings: dict) -> dict:
         result["issues"].append("Il colore nel titolo non coincide con la scheda prodotto. Verifica la variante.")
         aspects.pop("Colore", None)
     color = _one(title_colors | given | from_csv)
-    for attr in await ebay.aspects_cached(result["category_id"]):
+    attrs = await ebay.aspects_cached(result["category_id"])
+    manual = product.get("extra_aspects") or {}
+    sources = {key: ("manual" if key in manual else "csv") for key in aspects}
+    locked = set()
+    conflicts = set()
+    for attr in attrs:
         name, values = attr["name"], attr.get("values", [])
-        mode = attr.get("mode", "FREE_TEXT")
         supplied = [v.strip() for v in aspects.pop(name, []) if v.strip()]
-        candidates = supplied or [_candidate(name, values, product, color, fields)]
-        valid = []
-        for value in candidates:
-            if not value:
-                continue
-            choice = next((v for v in values if _norm(v) == _norm(value)), None)
-            if not choice and mode == "SELECTION_ONLY":
-                if supplied:
-                    result["warnings"].append(f"Verifica il valore di «{name}» fra le opzioni eBay.")
-                continue
-            valid.append(choice or value)
+        if color_conflict and name == "Colore":
+            locked.add(name)
+            continue
+        if supplied:
+            locked.add(name)
+            candidates = supplied
+        else:
+            candidates = match_facts(name, facts, attr)
+            # Prefer validated identifiers over text embedded in a description.
+            if name.casefold() in {"mpn", "ean", "marca", "brand"}:
+                field = {"mpn": "mpn", "ean": "ean", "marca": "brand", "brand": "brand"}[name.casefold()]
+                candidates = [product.get(field, "")]
+            if not candidates:
+                candidates = [_candidate(name, values, product, color)]
+        if _memory_mismatch(product["title"], name, candidates):
+            locked.add(name)
+            conflicts.add(name)
+            result["issues"].append(f"«{name}» non coincide con il titolo. Verifica la variante.")
+            continue
+        valid = _accepted(attr, candidates)
         if valid:
             aspects[name] = valid
-        elif attr["required"] or (color_conflict and name == "Colore"):
+            sources[name] = "manual" if name in manual else "csv"
+        elif supplied:
+            result["warnings"].append(f"Verifica il valore di «{name}» fra le opzioni eBay.")
+
+    # Use one verified page per item for all remaining fields. Do not query
+    # manufacturers for commercial or seller-specific information.
+    external = [a for a in attrs if a["name"] not in locked
+                and (a["name"] not in aspects or a.get("cardinality") == "MULTI")
+                and not re.search(r"garanzia|reso|venditore|spedizione|prezzo|condizione|^EAN$|^MPN$|^Marca$",
+                                  a["name"], re.I)]
+    manufacturer = {"status": "not_needed", "url": ""}
+    if external:
+        data = await lookup_official(product)
+        manufacturer = {"status": data["status"], "url": data["url"]}
+        official = data.get("facts", {})
+        if official:
+            for attr in external:
+                name = attr["name"]
+                values = _accepted(attr, match_facts(name, official, attr))
+                if not values or _memory_mismatch(product["title"], name, values):
+                    continue
+                existing = aspects.get(name, [])
+                additions = [v for v in values if _norm(v) not in {_norm(x) for x in existing}]
+                if additions:
+                    aspects[name] = (existing + additions)[:30]
+                    sources[name] = "mixed" if existing else "manufacturer"
+    result["manufacturer"] = manufacturer
+    _remove_invalid(attrs, aspects)
+    result["specifics"] = []
+    for attr in attrs:
+        name = attr["name"]
+        result["specifics"].append({
+            "name": name, "required": attr["required"], "usage": attr.get("usage", "OPTIONAL"),
+            "search_count": attr.get("search_count"), "source": sources.get(name) if name in aspects else None,
+        })
+        if name in aspects:
+            continue
+        if attr["required"] or name in conflicts or (color_conflict and name == "Colore"):
             if attr["required"]:
                 result["missing"].append(name)
-            result["missing_detail"].append({"name": name, "mode": mode, "values": values[:100]})
+            options = [v for v in attr.get("values", []) if _permitted(attr, v, aspects)]
+            result["missing_detail"].append({"name": name, "mode": attr.get("mode", "FREE_TEXT"),
+                                             "values": options[:100]})
+    for name in sorted(aspects.keys() - {a["name"] for a in attrs}):
+        result["specifics"].append({"name": name, "required": False, "usage": "OPTIONAL",
+                                    "search_count": None, "source": sources[name]})
     return result

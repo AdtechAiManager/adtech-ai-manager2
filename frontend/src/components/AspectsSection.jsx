@@ -3,6 +3,7 @@ import { api, formatApiError } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
+import { AspectPriority } from "@/components/ListingDraft";
 import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from "@/components/ui/select";
 import { Search, Tags, Save } from "lucide-react";
 import { toast } from "sonner";
@@ -52,8 +53,10 @@ const AspectRow = ({ aspect, rule, headers, onChange }) => (
   <div data-testid={`aspect-row-${aspect.name}`} className="grid grid-cols-1 md:grid-cols-5 gap-2 items-center py-2">
     <div className="md:col-span-2 min-w-0">
       <div className="text-sm font-semibold truncate">{aspect.name}</div>
-      {aspect.required ? <Badge className="bg-[#FEE2E2] text-[#B91C1C] hover:bg-[#FEE2E2] border-0 text-[10px]">Obbligatoria</Badge>
-        : aspect.usage === "RECOMMENDED" ? <Badge variant="outline" className="text-[10px]">Consigliata</Badge> : null}
+      <div className="flex flex-wrap items-center gap-1">
+        {aspect.required && <Badge className="bg-[#FEE2E2] text-[#B91C1C] hover:bg-[#FEE2E2] border-0 text-[10px]">Obbligatoria</Badge>}
+        <AspectPriority aspect={aspect} />
+      </div>
     </div>
     <div className="md:col-span-3 grid grid-cols-2 gap-2">
       <Select value={rule.column || NONE} onValueChange={(v) => onChange({ ...rule, column: v === NONE ? null : v })}>
@@ -85,7 +88,8 @@ export const AspectsSection = ({ source, headers, onSaved }) => {
       .finally(() => setLoading(false));
   }, [categoryId]);
 
-  const visible = showAll ? aspects : aspects.filter((a) => a.required || a.usage === "RECOMMENDED" || rules[a.name]);
+  const visible = showAll ? aspects : aspects.filter((a) =>
+    a.required || a.usage === "RECOMMENDED" || a.search_count > 0 || rules[a.name]);
   const missing = aspects.filter((a) => a.required && !rules[a.name]?.column && !rules[a.name]?.value?.trim());
 
   const save = async () => {
@@ -125,7 +129,7 @@ export const AspectsSection = ({ source, headers, onSaved }) => {
           </div>
           <div className="flex items-center justify-between gap-3 flex-wrap">
             <button data-testid="aspects-toggle-all" onClick={() => setShowAll(!showAll)} className="text-xs text-[#0053A0] font-semibold hover:underline">
-              {showAll ? "Mostra solo obbligatorie e consigliate" : `Mostra tutte (${aspects.length})`}
+              {showAll ? "Mostra solo i campi principali e configurati" : `Mostra tutte (${aspects.length})`}
             </button>
             <Button data-testid="aspects-save" onClick={save} className="bg-[#0053A0] hover:bg-[#003F7D] text-white">
               <Save className="w-4 h-4 mr-2" /> Salva caratteristiche

@@ -306,12 +306,17 @@ def make_copy(product: dict) -> dict:
     description = re.sub(r"(?<=[a-z0-9])(?=(?:Compatibilità|Memoria|Velocità|Alimentazione|Dimensioni|"
                          r"Connettività|Peso|Interfaccia|Potenza|Colore|Modello|Materiale|Contenuto)\s*:)", "\n", description)
     phone = title.lower().startswith(("smartphone", "cellulare", "telefono", "iphone", "apple iphone"))
+    verified_storage = [v for k, values in aspects.items() if k.casefold() in
+                        {"capacità di memorizzazione", "memoria interna", "capacità di archiviazione"} for v in values]
     seen = {frozenset(re.findall(r"\w+", v.lower())) for v in (raw, title)}
     for chunk in re.split(r"[\n|•;]+|(?<=[.!?])\s*(?=[A-ZÀ-Ú])", description):
         line = " ".join(chunk.split()).strip(" -•")
         line = re.sub(r",?\s+garantendo\b.*", "", line, flags=re.I)
         words = frozenset(re.findall(r"\w+", line.lower()))
         if not words or words in seen or private(line) or line.lower().startswith("la sua caratteristica distintiva"):
+            continue
+        if phone and verified_storage and re.search(r"\b(?:memoria interna|capacità di (?:memorizzazione|archiviazione))\b", line, re.I):
+            # Do not reintroduce a conflicting CSV variant after an explicit correction.
             continue
         seen.add(words)
         if _SLOGAN.search(line):
