@@ -71,7 +71,7 @@ export default function Sources() {
         <PricingDialog source={pricingSrc} open={!!pricingSrc} onOpenChange={(v) => !v && setPricingSrc(null)} onSaved={load} />
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+      <div className="grid gap-4" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 24rem), 1fr))" }}>
         {sources.length === 0 && (
           <div className="col-span-full border-2 border-dashed border-[#E5E7EB] rounded-xl p-12 text-center">
             <Database className="w-8 h-8 mx-auto text-[#9CA3AF]" />
@@ -80,58 +80,57 @@ export default function Sources() {
           </div>
         )}
         {sources.map((s) => (
-          <div key={s.id} data-testid={`source-card-${s.id}`} className="card-hover bg-white border border-[#E5E7EB] rounded-xl p-6">
+          <div key={s.id} data-testid={`source-card-${s.id}`} className="card-hover min-w-0 bg-white border border-[#E5E7EB] rounded-xl p-5">
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
-                <div className="font-heading font-semibold tracking-tight truncate">{s.name}</div>
+                <div className="font-heading font-semibold tracking-tight break-words">{s.name}</div>
                 {s.kind === "upload" ? (
                   <div className="text-xs text-[#6B7280] inline-flex items-center gap-1 mt-1 break-all">
                     <FileUp className="w-3 h-3" /> {s.file_name || "file caricato"}
                   </div>
                 ) : (
-                  <a href={s.url} target="_blank" rel="noreferrer" className="text-xs text-[#0053A0] hover:underline inline-flex items-center gap-1 mt-1 break-all">
-                    {s.url.length > 50 ? s.url.slice(0, 50) + "…" : s.url} <ExternalLink className="w-3 h-3" />
+                  <a href={s.url} target="_blank" rel="noreferrer" className="text-xs text-[#0053A0] hover:underline flex min-w-0 items-center gap-1 mt-1">
+                    <span className="min-w-0 truncate">{s.url.length > 50 ? s.url.slice(0, 50) + "…" : s.url}</span>
+                    <ExternalLink className="w-3 h-3 shrink-0" />
                   </a>
                 )}
               </div>
-              <button data-testid={`src-delete-${s.id}`} onClick={() => remove(s.id)} className="text-[#6B7280] hover:text-[#EF4444] transition-colors p-1">
+              <button data-testid={`src-delete-${s.id}`} aria-label={`Elimina ${s.name}`} onClick={() => remove(s.id)} className="shrink-0 text-[#6B7280] hover:text-[#EF4444] transition-colors p-1">
                 <Trash2 className="w-4 h-4" />
               </button>
             </div>
-            <div className="mt-4 grid grid-cols-3 gap-2 text-xs">
-              <div className="bg-[#F9FAFB] rounded-md p-2">
+            <div className="mt-4 grid grid-cols-2 gap-2 text-xs">
+              <div className="min-w-0 bg-[#F9FAFB] rounded-md p-3">
                 <div className="text-[10px] uppercase tracking-wider text-[#6B7280] font-semibold">Righe</div>
                 <div className="font-semibold">{s.row_count}</div>
               </div>
-              <div className="bg-[#F9FAFB] rounded-md p-2">
+              <div className="min-w-0 bg-[#F9FAFB] rounded-md p-3">
                 <div className="text-[10px] uppercase tracking-wider text-[#6B7280] font-semibold">Prezzo</div>
-                <div data-testid={`src-pricing-label-${s.id}`} className="font-semibold truncate">+{s.markup_pct}% · {ROUNDING_LABEL[s.rounding] || s.rounding}</div>
+                <div data-testid={`src-pricing-label-${s.id}`} className="font-semibold break-words">+{s.markup_pct}% · {ROUNDING_LABEL[s.rounding] || s.rounding}</div>
               </div>
-              <div className="bg-[#F9FAFB] rounded-md p-2">
-                <div className="text-[10px] uppercase tracking-wider text-[#6B7280] font-semibold">Ultimo fetch</div>
-                <div className="font-semibold truncate">{s.last_fetched_at ? new Date(s.last_fetched_at).toLocaleString("it-IT") : "—"}</div>
+              <div className="col-span-2 min-w-0 bg-[#F9FAFB] rounded-md p-3">
+                <div className="text-[10px] uppercase tracking-wider text-[#6B7280] font-semibold">Ultimo aggiornamento</div>
+                <div className="font-semibold break-words">{s.last_fetched_at ? new Date(s.last_fetched_at).toLocaleString("it-IT") : "—"}</div>
               </div>
             </div>
-            <div className="grid grid-cols-3 gap-2 mt-4">
+            <div className="flex flex-wrap gap-2 mt-4">
               {s.kind === "upload" ? (
-                <label className="w-full">
+                <label className="min-w-[6.5rem] flex-1">
                   <input data-testid={`src-reupload-${s.id}`} type="file" accept=".csv,text/csv,text/plain" className="hidden" onChange={(e) => { uploadNew(s.id, e.target.files?.[0]); e.target.value = ""; }} />
-                  <span className={`inline-flex w-full items-center justify-center h-9 rounded-md border border-[#E5E7EB] text-sm font-medium cursor-pointer hover:bg-[#F3F4F6] ${busy === s.id ? "opacity-50 pointer-events-none" : ""}`}>
-                    <FileUp className="w-4 h-4 mr-1.5" /> File
+                  <span className={`inline-flex w-full items-center justify-center gap-2 h-9 px-3 rounded-md border border-[#E5E7EB] text-sm font-medium cursor-pointer hover:bg-[#F3F4F6] ${busy === s.id ? "opacity-50 pointer-events-none" : ""}`}>
+                    <FileUp className="w-4 h-4 shrink-0" /> File
                   </span>
                 </label>
               ) : (
-                <Button data-testid={`src-fetch-${s.id}`} onClick={() => fetchNow(s.id)} disabled={busy === s.id} variant="outline">
-                  <Download className="w-4 h-4 mr-1.5" /> {busy === s.id ? "…" : "Importa"}
+                <Button data-testid={`src-fetch-${s.id}`} onClick={() => fetchNow(s.id)} disabled={busy === s.id} variant="outline" className="min-w-[6.5rem] flex-1 px-3">
+                  <Download className="w-4 h-4" /> {busy === s.id ? "…" : "Importa"}
                 </Button>
               )}
-              <Link to={`/sources/${s.id}/mapping`}>
-                <Button data-testid={`src-map-${s.id}`} variant="outline" className="w-full">
-                  <Settings2 className="w-4 h-4 mr-1.5" /> Mapping
-                </Button>
-              </Link>
-              <Button data-testid={`src-pricing-${s.id}`} variant="outline" onClick={() => setPricingSrc(s)}>
-                <Percent className="w-4 h-4 mr-1.5" /> Prezzo
+              <Button data-testid={`src-map-${s.id}`} variant="outline" asChild className="min-w-[6.5rem] flex-1 px-3">
+                <Link to={`/sources/${s.id}/mapping`}><Settings2 className="w-4 h-4" /> Mapping</Link>
+              </Button>
+              <Button data-testid={`src-pricing-${s.id}`} variant="outline" onClick={() => setPricingSrc(s)} className="min-w-[6.5rem] flex-1 px-3">
+                <Percent className="w-4 h-4" /> Prezzo
               </Button>
             </div>
           </div>
