@@ -10,7 +10,7 @@ jest.mock("@/lib/api", () => ({
 }));
 jest.mock("sonner", () => ({ toast: { success: jest.fn(), error: jest.fn() } }));
 
-const live = { id: "live-1", product_id: "product-1", ebay_item_id: "123456", sku: "SKU-1", title: "Prodotto di prova", price: 19.9, quantity: 3, mode: "live", status: "ACTIVE", last_synced_at: "2026-12-15T12:00:00Z" };
+const live = { id: "live-1", product_id: "product-1", offer_id: "offer-1", ebay_item_id: "123456", sku: "SKU-1", title: "Prodotto di prova", price: 19.9, quantity: 3, mode: "live", status: "ACTIVE", last_synced_at: "2026-12-15T12:00:00Z" };
 let root;
 let host;
 const click = async (element) => { await act(async () => { element.dispatchEvent(new MouseEvent("click", { bubbles: true })); }); };
@@ -71,4 +71,12 @@ test("pending termination disables the confirmation and prevents duplicate reque
   await click(confirm);
   expect(api.post).toHaveBeenCalledTimes(1);
   await act(async () => { finish({ data: { ok: true } }); });
+});
+
+test("a failed publication without an eBay offer has no termination action", async () => {
+  await act(async () => { root.unmount(); });
+  api.get.mockResolvedValue({ data: [{ ...live, offer_id: null, status: "ERROR" }] });
+  root = createRoot(host);
+  await act(async () => { root.render(<Listings />); });
+  expect(document.querySelector('[data-testid="listing-end-live-1"]')).toBeNull();
 });

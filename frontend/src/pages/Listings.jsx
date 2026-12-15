@@ -107,7 +107,7 @@ export default function Listings() {
                     </td>
                     <td className="px-4 py-3 text-xs text-[#6B7280]">{new Date(l.last_synced_at).toLocaleString("it-IT")}</td>
                     <td className="px-4 py-3 text-right">
-                      {l.status !== "ENDED" && (
+                      {l.status !== "ENDED" && (l.mode !== "live" || l.offer_id) && (
                         <Button data-testid={`listing-end-${l.id}`} variant="outline" size="sm"
                           className="text-[#B91C1C] border-[#FECACA] hover:bg-[#FEF2F2] hover:text-[#991B1B]"
                           disabled={ending || loading || !l.product_id} onClick={() => setToEnd(l)}
