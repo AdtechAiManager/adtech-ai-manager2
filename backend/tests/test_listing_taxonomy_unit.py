@@ -70,14 +70,29 @@ class PrepareTaxonomyTests(unittest.IsolatedAsyncioTestCase):
     async def test_machine_is_not_a_spare_part_and_wrong_explicit_choice_is_not_overwritten(self):
         product = {"title": "MACCHINA DA CAFFE' A MODO MIO LAVAZZA JOLIE EVO BLACK"}
         self.suggest.return_value = [{"id": "11", "name": "Ricambi per macchine da caffè"},
-                                     {"id": "12", "name": "Macchine da caffè"}]
+                                     {"id": "184665", "name": "Macchine da caffè americano"},
+                                     {"id": "79630", "name": "Caffè: capsule e cialde"},
+                                     {"id": "156775", "name": "Macchine espresso a cialde, capsule"}]
         result = await taxonomy.prepare_taxonomy(product, {})
-        self.assertEqual(result["category_id"], "12")
+        self.assertEqual(result["category_id"], "156775")
+        self.suggest.assert_awaited_once_with("macchina da caffè a capsule")
         result = await taxonomy.prepare_taxonomy({**product, "ebay_category_id": "11",
                                                   "ebay_category_name": "Ricambi caffè e tè"}, {})
         self.assertTrue(result["issues"])
         self.assertEqual(result["category_id"], "11")
-        self.assertEqual(result["suggested_category"], self.suggest.return_value[1])
+        self.assertEqual(result["suggested_category"], self.suggest.return_value[3])
+
+    async def test_capsule_machine_cannot_fall_back_to_filter_coffee_or_consumables(self):
+        self.suggest.return_value = [{"id": "184665", "name": "Macchine da caffè americano"},
+                                     {"id": "79630", "name": "Caffè: capsule e cialde"}]
+        product = {"title": "MACCHINA DA CAFFÈ A CAPSULE"}
+        for selected in ({}, {"ebay_category_id": "184665", "ebay_category_name": "Macchine da caffè americano"}):
+            result = await taxonomy.prepare_taxonomy({**product, **selected}, {})
+            self.assertTrue(result["issues"])
+            self.assertIsNone(result["suggested_category"])
+        self.aspects.assert_not_awaited()
+        result = await taxonomy.prepare_taxonomy({"title": "MACCHINA DA CAFFÈ AMERICANO"}, {})
+        self.assertEqual(result["category_id"], "184665")
 
     async def test_cover_does_not_inherit_the_phone_model_or_brand(self):
         self.suggest.return_value = [{"id": "11", "name": "Cellulari e smartphone"},
