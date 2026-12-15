@@ -1,7 +1,7 @@
 import asyncio
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException
 import httpx
@@ -26,6 +26,12 @@ def collection(rows):
 
 class BulkTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        # No network access: category lookups and all subsequent eBay calls are mocked.
+        self.categories = self.enterContext(patch.object(ebay, "best_categories", return_value=[
+            {"id": "123", "name": "Articoli"}
+        ]))
+        self.attrs = self.enterContext(patch.object(ebay, "aspects_cached", return_value=[]))
+        self.suggestions = self.enterContext(patch.object(ebay, "suggest_categories", return_value=[]))
         self.products = [product("1"), product("2")]
         self.history = []
         self.rule = {"id": "csv", "markup_pct": 80, "rounding": ".90"}
@@ -110,6 +116,21 @@ class BulkTests(unittest.IsolatedAsyncioTestCase):
         self.publish.assert_not_awaited()
         self.log.assert_not_awaited()
 
+    async def test_long_charger_variants_keep_distinct_codes_and_colours(self):
+        prefix = "CARICABATTERIA DA RETE SAMSUNG SUPER FAST CHARGING 25W USB-C + CAVO TYPE-C "
+        self.products[0].update(title=prefix + "EP-T2510XWEGEU WHITE", brand="SAMSUNG", mpn="EP-T2510XWEGEU")
+        self.products[1].update(title=prefix + "EP-T2510XBEGEU BLACK", brand="SAMSUNG", mpn="EP-T2510XBEGEU")
+        self.assertEqual(self.products[0]["title"][:80], self.products[1]["title"][:80])
+        first, second = await self.review("1", "2")
+        self.assertIn("EP-T2510XWEGEU White", first["title"])
+        self.assertIn("EP-T2510XBEGEU Black", second["title"])
+        self.assertTrue(first["snapshot"] and second["snapshot"])
+        self.assertEqual((await self.review("2"))[0]["snapshot"], second["snapshot"])
+        # A duplicate outside the selection is still unsafe, including after shortening.
+        self.products.append(product("3", title=self.products[1]["title"], brand="SAMSUNG", mpn="EP-T2510XBEGEU"))
+        self.assertFalse((await self.review("2"))[0]["snapshot"])
+        self.publish.assert_not_awaited()
+
     async def test_history_excludes_mock_ended_failed_and_same_sku_or_title(self):
         for status, mode in [("ACTIVE", "mock"), ("ENDED", "live"), ("ERROR", "live")]:
             self.history[:] = [dict(product("1"), product_id="1", status=status, mode=mode)]
@@ -169,3 +190,82 @@ class BulkTests(unittest.IsolatedAsyncioTestCase):
             finish.set()
         self.assertEqual((await first)[0]["status"], "published")
         self.publish.assert_awaited_once()
+
+
+    async def test_offer_is_the_exact_draft_through_inventory_and_ebay(self):
+        self.products[0].update(title="SMARTPHONE SAMSUNG A176 GALAXY A17 5G 8+256GB DUOS GRAY ITALIA",
+                                brand="SAMSUNG", ebay_category_id="9355", description="<script>BAD</script>",
+                                mpn="SM-A176", ean="1234567890123")
+        self.attrs.return_value = [{"name": "Colore", "required": True, "values": ["Grigio"]}]
+        rows = await self.review("1")
+        draft = rows[0]["draft"]
+        self.assertIn("Ad-tech store", draft["description"])
+        self.assertNotIn("BAD", draft["description"])
+        self.assertEqual(draft["aspects"]["Colore"], ["Grigio"])
+        self.assertLessEqual(len(draft["title"]), 80)
+        self.publish.assert_not_awaited()
+        self.assertEqual((await self.submit(rows))[0]["status"], "published")
+        sent = self.publish.await_args.args[0]
+        self.assertNotEqual(self.products[0]["title"], sent["title"])
+        self.assertEqual(self.products[0]["description"], "<script>BAD</script>")
+        config = {**self.settings, "fulfillment_policy_id": "f", "return_policy_id": "r"}
+        with patch.object(ebay, "api", side_effect=[{}, {"offerId": "o"}, {"listingId": "l"}]) as api:
+            await ebay.publish(self.db, sent, config)
+        inv = api.await_args_list[0].args[3]["product"]
+        offer = api.await_args_list[1].args[3]
+        self.assertEqual(inv["title"], draft["title"])
+        self.assertEqual(inv["aspects"], draft["aspects"])
+        self.assertEqual(inv["imageUrls"], [draft["image"]])
+        self.assertNotIn("ean", inv)
+        self.assertEqual(offer["listingDescription"], draft["description"])
+        self.assertEqual(offer["categoryId"], draft["category_id"])
+        self.assertEqual(offer["merchantLocationKey"], "Cava")
+        self.assertEqual(offer["availableQuantity"], self.products[0]["quantity"])
+
+    async def test_unknown_required_field_blocks_only_its_own_draft(self):
+        self.attrs.return_value = [{"name": "Tipo", "required": True, "values": []}]
+        self.products[1]["extra_aspects"] = {"Tipo": ["Manuale"]}
+        first, second = await self.review("1", "2")
+        self.assertFalse(first["snapshot"])
+        self.assertEqual(first["draft"]["missing"], ["Tipo"])
+        self.assertIn("Tipo", first["reason"])
+        self.assertTrue(second["snapshot"])
+        self.assertTrue(first["draft"]["description"])
+        self.assertFalse(self.publish.called)
+
+    async def test_stale_taxonomy_and_changed_text_cannot_publish(self):
+        rows = await self.review("1")
+        self.categories.return_value = [{"id": "456", "name": "Modificata"}]
+        self.assertEqual((await self.submit(rows))[0]["status"], "skipped")
+        rows = await self.review("2")
+        self.products[1]["description"] = "Una nuova descrizione."
+        self.assertEqual((await self.submit(rows))[0]["status"], "skipped")
+        self.publish.assert_not_awaited()
+
+    async def test_taxonomy_error_does_not_expose_details_or_allow_submission(self):
+        self.categories.side_effect = ebay.EbayError("secret token")
+        item, = await self.review("1")
+        self.assertNotIn("secret", str(item))
+        self.assertFalse(item["snapshot"])
+        self.assertIn("non disponibile", item["reason"])
+        self.mark_error.assert_not_awaited()
+        self.publish.assert_not_awaited()
+
+    async def test_only_single_can_retry_a_certain_validation_failure_after_correction(self):
+        failed = dict(product("1"), product_id="1", mode="live", status="ERROR",
+                      error="Mancano caratteristiche obbligatorie per la categoria")
+        self.history.append(failed)
+        self.db.listings.find_one.return_value = failed
+        self.assertFalse((await self.review("1"))[0]["snapshot"])
+        body = {"product_ids": ["1"], "single": True}
+        draft = (await self.client.post("bulk-preview", json=body)).json()["items"][0]
+        self.assertTrue(draft["snapshot"])
+        result = await self.client.post("bulk-publish-new", json={
+            "items": [{"id": "1", "snapshot": draft["snapshot"]}], "single": True,
+        })
+        self.assertEqual(result.json()["results"][0]["status"], "published")
+        self.publish.assert_awaited_once()
+        failed["error"] = "Connessione interrotta"
+        refused = (await self.client.post("bulk-preview", json=body)).json()["items"][0]
+        self.assertFalse(refused["snapshot"])
+        self.assertEqual((await self.client.post("bulk-preview", json={**body, "product_ids": ["1", "2"]})).status_code, 422)

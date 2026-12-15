@@ -28,6 +28,7 @@ import ebay  # noqa: E402  (reads env after load_dotenv)
 import notifier  # noqa: E402
 from auth import build_auth  # noqa: E402
 from bulk_publication import build_bulk_publication_router  # noqa: E402
+from listing_draft import listing_product, prepare_listing  # noqa: E402
 from location_management import build_location_management_router  # noqa: E402
 
 APP_URL = os.environ.get("APP_PUBLIC_URL", "")
@@ -731,6 +732,8 @@ async def set_product_aspects(product_id: str, body: ProductAspectsIn):
 
 async def _publish_one(product: dict, mode: str, settings: dict) -> Listing:
     existing = await db.listings.find_one({"product_id": product["id"]}, {"_id": 0})
+    if mode == "live" and not product.get("_prepared") and not product.get("published"):
+        product = listing_product(product, await prepare_listing(product, settings))
     base = {
         "title": product["title"],
         "sku": product["sku"],
@@ -746,8 +749,9 @@ async def _publish_one(product: dict, mode: str, settings: dict) -> Listing:
         if not img.startswith(("https://", "http://")) or img in MOCK_IMAGES:
             raise ebay.EbayError("Manca una foto reale del prodotto: in Mapping associa la colonna immagine del CSV (link https).")
         prev_offer = existing.get("offer_id") if existing and existing.get("mode") == "live" else None
-        product = await _auto_category(product, settings)
-        product, _ = await _complete_aspects(product, ebay.resolve_category(product, settings)) if ebay.resolve_category(product, settings) else (product, [])
+        if not product.get("_prepared"):
+            product = await _auto_category(product, settings)
+            product, _ = await _complete_aspects(product, ebay.resolve_category(product, settings)) if ebay.resolve_category(product, settings) else (product, [])
         res = await ebay.publish(db, product, settings, prev_offer)
         base["offer_id"] = res["offer_id"]
         item_id = res.get("listing_id") or (existing or {}).get("ebay_item_id") or res["offer_id"]
