@@ -5,7 +5,7 @@ import time
 import ebay
 from listing_copy import colors
 from official_sites import lookup_official
-from specifics_facts import facts_from_catalog, match_facts
+from specifics_facts import category_facts, declared_fields, facts_from_catalog, match_facts
 
 
 def _norm(value):
@@ -255,7 +255,7 @@ async def prepare_taxonomy(product: dict, settings: dict) -> dict:
     await _category(product, settings, result)
     if result["issues"]:
         return result
-    facts = facts_from_catalog(product)
+    facts = category_facts(product["title"], facts_from_catalog(product))
     title_colors = colors(product["title"])
     given = colors(" ".join(aspects.get("Colore", [])))
     from_csv = colors(" ".join(match_facts("Colore", facts, {})))
@@ -270,7 +270,11 @@ async def prepare_taxonomy(product: dict, settings: dict) -> dict:
     attrs = await ebay.aspects_cached(result["category_id"])
     manual = product.get("extra_aspects") or {}
     sources = {key: ("manual" if key in manual else "csv") for key in aspects}
-    locked = set()
+    declared = declared_fields(facts, attrs)
+    locked = declared.copy()
+    if len(title_colors) > 1:
+        # A two-colour title is not permission to choose one colour from another source.
+        locked.add("Colore")
     conflicts = set()
     for attr in attrs:
         name, values = attr["name"], attr.get("values", [])
@@ -287,8 +291,10 @@ async def prepare_taxonomy(product: dict, settings: dict) -> dict:
             if name.casefold() in {"mpn", "ean", "marca", "brand"}:
                 field = {"mpn": "mpn", "ean": "ean", "marca": "brand", "brand": "brand"}[name.casefold()]
                 candidates = [product.get(field, "")]
-            if not candidates:
+            if not candidates and name not in declared:
                 candidates = [_candidate(name, values, product, color)]
+            if any(candidates):
+                locked.add(name)
         if _memory_mismatch(product["title"], name, candidates):
             locked.add(name)
             conflicts.add(name)
@@ -310,7 +316,7 @@ async def prepare_taxonomy(product: dict, settings: dict) -> dict:
     if external and not color_conflict and not conflicts:
         data = await lookup_official(product)
         manufacturer = {"status": data["status"], "url": data["url"]}
-        official = data.get("facts", {})
+        official = category_facts(product["title"], data.get("facts") or {})
         if official:
             for attr in external:
                 name = attr["name"]

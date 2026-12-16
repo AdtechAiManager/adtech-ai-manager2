@@ -32,6 +32,39 @@ class SpecificsTests(unittest.IsolatedAsyncioTestCase):
                       "CPU": ["Octa-Core"], "Peso": ["192 g"], "Colore": ["Nero"],
                       "Materiale": ["Vetro"], "Garanzia venditore": ["2 anni"]}}))
 
+    async def test_iron_uses_soleplate_from_row_and_only_missing_fields_from_verified_sheet(self):
+        self.items.return_value = [
+            attr("Colore"), attr("Materiale della piastra", ["Acciaio inox", "Ceramica"]),
+            attr("Capacità"), attr("Caratteristiche", ["Autopulizia", "Stiratura verticale", "Spray"],
+                                   mode="SELECTION_ONLY", cardinality="MULTI"), attr("Tasso di vapore")]
+        product = {"title": "FERRO DA STIRO A VAPORE BIANCO/VIOLA", "ebay_category_id": "43513",
+                   "description": "La piastra in acciaio inox ad alta scorrevolezza distribuisce il calore."}
+        self.official.return_value = {"status": "found", "url": "https://example.test/iron", "facts": {
+            "Colore": ["Bianco"], "Materiale piastra": ["Ceramica"], "Capacità serbatoio": ["280 ml"],
+            "Self-cleaning": ["Sì"], "Stiratura verticale": ["Sì"], "Pulsante spray": ["No"],
+            "Colpo vapore": ["156 g"]}}
+        draft = await prepare_taxonomy(product, {})
+        self.assertEqual(draft["aspects"], {"Materiale della piastra": ["Acciaio inox"], "Capacità": ["280 ml"],
+                                            "Caratteristiche": ["Autopulizia", "Stiratura verticale"]})
+        origins = {x["name"]: x["source"] for x in draft["specifics"]}
+        self.assertEqual(origins["Materiale della piastra"], "csv")
+        self.assertEqual(origins["Capacità"], "manufacturer")
+        self.assertIsNone(origins["Colore"])
+        self.assertIsNone(origins["Tasso di vapore"])
+        other = await prepare_taxonomy({**product, "title": "FILTRO PER FERRO DA STIRO", "description": ""}, {})
+        self.assertNotIn("Capacità", other["aspects"])
+        self.assertNotIn("Caratteristiche", other["aspects"])
+        negative = await prepare_taxonomy({**product, "description": "Stiratura verticale: No"}, {})
+        self.assertNotIn("Caratteristiche", negative["aspects"])
+
+    async def test_no_replacement_for_uncertain_or_unusable_csv_values(self):
+        self.items.return_value = [attr("Peso"), attr("Materiale", ["Vetro"], mode="SELECTION_ONLY"),
+                                   attr("Sistema operativo")]
+        product = {**PHONE, "csv_fields": {"Peso": "180 g", "Weight": "195 g", "Materiale": "Acciaio"}}
+        draft = await prepare_taxonomy(product, {})
+        self.assertEqual(draft["aspects"], {"Sistema operativo": ["Android"]})
+        self.assertEqual(draft["specifics"][2]["source"], "manufacturer")
+
     async def test_real_taxonomy_fields_sorted_and_constrained_without_truncating_choices(self):
         raw = [
             {"localizedAspectName": "Opzionale", "aspectConstraint": {"aspectUsage": "OPTIONAL"}},

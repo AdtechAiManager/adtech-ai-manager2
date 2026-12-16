@@ -54,6 +54,7 @@ _GROUPS = (
     "Spessore|Thickness", "Peso|Weight|Item weight|Peso netto|Net weight",
     "Capacità|Capacity", "Pressione|Pressure", "Numero di tazze|Number of cups",
     "Capacità serbatoio acqua|Capacità del serbatoio dell'acqua|Water tank capacity",
+    "Materiale della piastra|Materiale piastra|Soleplate material",
     "Tipo di caffè|Coffee input type|Coffee type", "Classe di efficienza energetica|Energy efficiency class",
     "Piattaforma|Platform", "Genere|Genre", "Lingua|Language", "Forma|Shape", "Finitura|Finish",
     "Motivo|Pattern", "Paese di fabbricazione|Paese di produzione|Country of manufacture",
@@ -106,6 +107,8 @@ _SCREEN = r"(?:display|schermo|screen)"
 _PANEL = r"(?:(?:Dynamic |Super )?AMOLED|OLED|IPS LCD|LCD|QLED)"
 _DIAGONAL = r'\d{1,3}(?:[.,]\d+)?\s*(?:["”″]|pollici|inch(?:es)?)'
 _PROSE = (
+    ("Materiale della piastra", r"\bpiastra in (acciaio (?:inox|inossidabile)|ceramica|alluminio|titanio)\b"),
+    ("Capacità serbatoio acqua", r"\bserbatoio (?:dell['’]acqua |acqua )?da (\d+(?:[.,]\d+)?\s*(?:ml|cl|litri|l))\b"),
     ("Modello di chipset", r"\b(?:processore|processor|cpu)\s*:?\s*((?:Exynos|Dimensity|Helio|Snapdragon)\s+[a-z]?\d+\w*(?:\s+Gen\s+\d+)?)(?![\w+])"),
     ("Tecnologia dello schermo", rf"\b{_SCREEN}\s*:?\s*({_PANEL})\b"),
     ("Dimensioni schermo", rf"\b{_SCREEN}\s*:?\s*(?:{_PANEL}\s+)?(?:da\s+)?({_DIAGONAL})"),
@@ -164,6 +167,49 @@ def facts_from_catalog(product: dict) -> dict[str, list[str]]:
     return facts
 
 
+_IRON_FEATURES = {
+    "self cleaning": "Autopulente", "stiratura verticale": "Stiratura verticale",
+    "regolazione vapore": "Vapore regolabile", "pulsante spray": "Funzione spray",
+}
+
+
+def category_facts(title, facts):
+    """Map explicit technical labels only where their meaning is specific to the appliance."""
+    if not re.match(r"^\s*ferro da stiro\b", title, re.I):
+        return facts
+    result = dict(facts)
+    labels = {}
+    for key, values in facts.items():
+        labels.setdefault(_key(key), []).extend(values)
+    yes = {"si", "yes", "true"}
+
+    def enabled(key):
+        return bool(labels.get(key)) and all(_key(v) in yes for v in labels[key])
+
+    if enabled("piastra inox"):
+        result.setdefault("Materiale piastra", ["Acciaio inox"])
+    if "capacita" not in labels:
+        tank = [v for k, values in facts.items()
+                if _field(k)[0] in {"capacita serbatoio acqua", "capacita serbatoio"}
+                for v in values if re.fullmatch(r"\d+(?:[.,]\d+)?\s*(?:ml|cl|l|litri)", v, re.I)]
+        if tank:
+            result["Capacità"] = tank
+    features = [feature for label, feature in _IRON_FEATURES.items() if enabled(label)]
+    if features:
+        result.setdefault("Caratteristiche", features)
+    return result
+
+
+def declared_fields(facts, attrs):
+    """An explicit value which cannot be sent to eBay is still not an empty CSV field."""
+    keys = {_field(key)[0] for key, values in facts.items() if values}
+    if "piastra inox" in keys:
+        keys.add("materiale della piastra")
+    if keys.intersection(_IRON_FEATURES):
+        keys.add("caratteristiche")
+    return {attr["name"] for attr in attrs if _field(attr["name"])[0] in keys}
+
+
 _TRANSLATIONS = {
     "yes": "Sì", "si": "Sì", "true": "Sì", "false": "No", "no": "No",
     "black": "Nero", "blue": "Blu", "green": "Verde", "white": "Bianco", "red": "Rosso", "yellow": "Giallo",
@@ -171,6 +217,9 @@ _TRANSLATIONS = {
     "stainless steel": "Acciaio inox", "plastic": "Plastica", "glass": "Vetro", "aluminum": "Alluminio",
 }
 _EQUIVALENTS = {
+    "materiale della piastra": {"acciaio inossidabile": "acciaio inox", "stainless steel": "acciaio inox"},
+    "caratteristiche": {"autopulizia": "autopulente", "funzione autopulente": "autopulente",
+                       "vapore verticale": "stiratura verticale", "spray": "funzione spray"},
     "connettivita": {"wifi": "wi fi", "usb tipo c": "usb c", "usb type c": "usb c"},
     "slot scheda sim": {"doppia sim": "dual sim", "sim singola": "single sim", "singola sim": "single sim"},
 }
