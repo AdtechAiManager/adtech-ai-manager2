@@ -2,7 +2,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from fresh_rows import fresh_products
+from fresh_rows import _sale_fields_for_update, fresh_products
 
 
 HEADER = "SKU;Nome;Prezzo;Qta;Marca;EAN;Colore;Descrizione;Foto\r\n"
@@ -11,6 +11,16 @@ OTHER = "12;Altro;120;4;Acme;8003705107342;Rosso;Diversa;b.jpg\r\n"
 PRODUCT = {"sku": "00012", "id": "p1", "source_id": "source-A", "title": "Modello; 12", "brand": "Acme",
            "ean": "4006381333931", "description": "Dato precedente", "price": 987,
            "aspects": {"Colore": ["Nero"]}, "csv_fields": {"Lingua": "vecchia"}}
+
+
+class UpdateSaleFieldsTests(unittest.TestCase):
+    def test_quantity_update_distinguishes_explicit_zero_from_missing_or_fractional_stock(self):
+        mapping = {"quantity": "Qta", "price": "Prezzo"}
+        for value in ("", "disponibile", "-1", "1.5", "NaN", "inf"):
+            with self.subTest(value=value):
+                self.assertEqual(_sale_fields_for_update({"Qta": value, "Prezzo": "24,90"}, mapping), ["quantity"])
+        self.assertEqual(_sale_fields_for_update({"Qta": "0,00", "Prezzo": "24,90"}, mapping), [])
+        self.assertEqual(_sale_fields_for_update({"Qta": "5", "Prezzo": ""}, mapping), ["price"])
 
 
 class RowTests(unittest.IsolatedAsyncioTestCase):

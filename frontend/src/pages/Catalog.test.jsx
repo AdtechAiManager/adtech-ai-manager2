@@ -2,6 +2,8 @@ import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import Catalog from "./Catalog";
 import { api } from "@/lib/api";
+import { compareCatalog } from "@/lib/catalogComparison";
+jest.mock("@/lib/catalogComparison", () => ({ compareCatalog: jest.fn() }));
 
 jest.mock("@/lib/api", () => ({
   api: { get: jest.fn(), post: jest.fn() },
@@ -40,7 +42,12 @@ const loadPhotos = () => act(async () => {
 let root;
 let host;
 
+const comparisons = (rows) => ({
+  importedAt: new Date().toISOString(), unidentified: 0,
+  rows: new Map(rows.map((p) => [p.id, { id: p.id, status: p.published ? "present" : "absent" }])),
+});
 const renderCatalog = async (rows) => {
+  compareCatalog.mockResolvedValue(comparisons(rows));
   api.get.mockResolvedValue({ data: rows });
   await act(async () => { root.render(<Catalog />); });
 };
@@ -93,10 +100,11 @@ test("the single listing result remains readable until dismissal even if the pro
   await click("bulk-confirm");
   expect(document.querySelector('[role="alertdialog"]').textContent).toContain("item-p0");
   expect(api.get).toHaveBeenCalledTimes(1);
+  compareCatalog.mockResolvedValue(comparisons([{ ...rows[0], published: true }]));
   await click("bulk-cancel");
   expect(api.get).toHaveBeenCalledTimes(2);
   expect(byId("cat-preview-p0")).toBeNull();
-  expect(byId("cat-row-p0").textContent).toContain("Pubblicato");
+  expect(byId("cat-row-p0").textContent).toContain("Già su eBay");
 });
 
 test("an unreadable photo blocks publication even for an otherwise valid draft", async () => {
@@ -254,4 +262,31 @@ test("a network failure neither retries the uncertain batch nor sends the next o
   await click("bulk-confirm");
   expect(api.post).toHaveBeenCalledTimes(2);
   expect(document.querySelector('[role="alert"]').textContent).toContain("Esito incerto");
+});
+
+test("the bulk preview receives only verified absent rows, including an old local simulation", async () => {
+  const rows = products(4);
+  rows[0].published = true;
+  compareCatalog.mockResolvedValueOnce({
+    importedAt: new Date().toISOString(), unidentified: 1,
+    rows: new Map(["absent", "present", "ambiguous", "unknown"].map((status, i) => [rows[i].id, { id: rows[i].id, status, listing_ids: [] }])),
+  });
+  await renderCatalog(rows);
+  expect(byId("cat-row-p0").textContent).toContain("Nuovo candidato");
+  expect(byId("cat-preview-p0")).not.toBeNull();
+  expect(byId("cat-preview-p1")).toBeNull();
+  expect(byId("cat-row-p2").textContent).toContain("Da verificare");
+  await click("cat-select-all");
+  preview([rows[0]]);
+  await click("cat-bulk-upload");
+  expect(api.post).toHaveBeenCalledWith("/products/bulk-preview", { product_ids: ["p0"] });
+});
+
+test("a failed account check does not enable publication", async () => {
+  compareCatalog.mockRejectedValueOnce({ response: { data: { detail: "Collega eBay" } } });
+  await renderCatalog(products(1));
+  await click("cat-select-all");
+  expect(byId("cat-bulk-upload").disabled).toBe(true);
+  expect(byId("cat-preview-p0").disabled).toBe(true);
+  expect(document.querySelector('[role="alert"]').textContent).toContain("Collega eBay");
 });

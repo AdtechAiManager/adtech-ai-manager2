@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
+import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { LayoutDashboard, Database, Package, ShoppingBag, ScrollText, Store, CircleDot, Plug, LogOut, KeyRound } from "lucide-react";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
@@ -24,7 +24,8 @@ const ModeBadge = ({ live, testId }) => (
 
 export default function AppShell() {
   const { pathname } = useLocation();
-  const activeLabel = NAV.find((n) => pathname.startsWith(n.to))?.label ?? "Dashboard";
+  const navigate = useNavigate();
+  const activePage = NAV.find((n) => pathname.startsWith(n.to)) || NAV[0];
   const [live, setLive] = useState(false);
   const [pwOpen, setPwOpen] = useState(false);
   const { user, logout } = useAuth();
@@ -87,14 +88,18 @@ export default function AppShell() {
 
       {/* Main */}
       <main className="flex-1 flex flex-col min-w-0">
-        <header className="h-16 bg-white border-b border-[#E5E7EB] flex items-center justify-between px-8 sticky top-0 z-30">
+        <header className="h-16 bg-white border-b border-[#E5E7EB] flex items-center justify-between px-3 sm:px-8 sticky top-0 z-30">
           <div className="flex items-center gap-3">
-            <Link to="/dashboard" className="md:hidden">
+            <Link to="/dashboard" className="md:hidden" aria-label="Dashboard">
               <Store className="w-5 h-5 text-[#0053A0]" />
             </Link>
-            <div>
+            <select className="md:hidden max-w-36 rounded border bg-white p-1.5 text-sm" aria-label="Apri pagina del gestionale"
+              value={activePage.to} onChange={(event) => navigate(event.target.value)}>
+              {NAV.map((item) => <option key={item.to} value={item.to}>{item.label}</option>)}
+            </select>
+            <div className="hidden md:block">
               <div className="text-[11px] uppercase tracking-[0.2em] text-[#6B7280] font-semibold">Pannello</div>
-              <h1 className="font-heading font-semibold text-lg tracking-tight">{activeLabel}</h1>
+              <h1 className="font-heading font-semibold text-lg tracking-tight">{activePage.label}</h1>
             </div>
           </div>
           <div className="flex items-center gap-3">

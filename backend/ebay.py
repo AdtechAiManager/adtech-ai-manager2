@@ -8,7 +8,7 @@ import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from typing import Optional
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import httpx
 from cryptography.fernet import Fernet
@@ -401,7 +401,7 @@ async def publish(db, product: dict, settings: dict, existing_offer_id: Optional
     missing = [n for n in await required_aspects(category_id) if not product.get("aspects", {}).get(n)]
     if missing:
         raise EbayError(f"Mancano caratteristiche obbligatorie per la categoria {category_id}: {', '.join(missing)}. Compilale nel Catalogo: pulsante Compila nella colonna Categoria eBay.")
-    await api(db, "PUT", f"{INVENTORY_API}/inventory_item/{sku}", _inventory_item(product, settings.get("condition") or "NEW"))
+    await api(db, "PUT", f"{INVENTORY_API}/inventory_item/{quote(sku, safe='')}", _inventory_item(product, settings.get("condition") or "NEW"))
     offer = {
         "sku": sku,
         "marketplaceId": MARKETPLACE,
