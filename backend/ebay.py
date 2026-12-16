@@ -5,6 +5,7 @@ import os
 import re
 import secrets
 import time
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import urlencode
@@ -27,6 +28,10 @@ TOKEN_DOC_ID = "default"
 
 
 class EbayError(Exception):
+    pass
+
+
+class _InvalidGrant(EbayError):
     pass
 
 
@@ -77,10 +82,19 @@ async def build_connect_url(db) -> str:
 
 
 async def _token_request(data: dict) -> dict:
-    async with httpx.AsyncClient(timeout=20) as c:
-        r = await c.post(TOKEN_URL, headers=_basic_headers(), data=data)
+    try:
+        async with httpx.AsyncClient(timeout=20) as c:
+            r = await c.post(TOKEN_URL, headers=_basic_headers(), data=data)
+    except httpx.RequestError as exc:
+        raise EbayError("Il servizio di autorizzazione eBay non è raggiungibile.") from exc
     if r.status_code >= 400:
-        raise EbayError(f"Token eBay rifiutato ({r.status_code}): {r.text[:300]}")
+        try:
+            error = r.json().get("error")
+        except (ValueError, AttributeError):
+            error = None
+        if error == "invalid_grant":
+            raise _InvalidGrant("Autorizzazione eBay non valida o scaduta.")
+        raise EbayError(f"Errore del servizio di autorizzazione eBay (HTTP {r.status_code}).")
     return r.json()
 
 
@@ -132,14 +146,18 @@ async def _access_token(db, force_refresh: bool = False) -> str:
                 "refresh_token": f.decrypt(doc["refresh_token"].encode()).decode(),
                 "scope": " ".join(SCOPES),
             })
-        except EbayError:
-            await disconnect(db)
-            raise EbayError("Autorizzazione eBay scaduta: ricollega l'account")
+        except _InvalidGrant as exc:
+            await db.ebay_tokens.delete_one({"id": TOKEN_DOC_ID, "refresh_token": doc["refresh_token"]})
+            raise EbayError("Autorizzazione eBay scaduta: ricollega l'account") from exc
         upd = {
             "access_token": f.encrypt(data["access_token"].encode()).decode(),
             "access_expires_at": int(time.time()) + int(data.get("expires_in", 7200)),
         }
-        await db.ebay_tokens.update_one({"id": TOKEN_DOC_ID}, {"$set": upd})
+        updated = await db.ebay_tokens.update_one(
+            {"id": TOKEN_DOC_ID, "refresh_token": doc["refresh_token"]}, {"$set": upd}
+        )
+        if not updated.matched_count:
+            raise EbayError("Il collegamento eBay è cambiato durante il rinnovo del token.")
         return data["access_token"]
     return f.decrypt(doc["access_token"].encode()).decode()
 
@@ -173,6 +191,131 @@ def _readable_error(r: httpx.Response) -> str:
         params = ", ".join(p.get("value", "") for p in e.get("parameters", [])[:3] if p.get("value"))
         msgs.append(f"[{e.get('errorId', '?')}] {msg}" + (f" ({params})" if params else ""))
     return f"eBay {r.status_code}: " + (" | ".join(msgs) if msgs else r.text[:400])
+
+
+_TRADING_NAMESPACE = "urn:ebay:apis:eBLBaseComponents"
+_NS = {"": _TRADING_NAMESPACE}
+
+
+class _TradingTokenError(EbayError):
+    pass
+
+
+def _quantity(node: ET.Element, path: str) -> Optional[int]:
+    value = node.findtext(path, namespaces=_NS)
+    if value is None:
+        return None
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise EbayError("eBay ha restituito una quantità non valida.") from exc
+    if number < 0:
+        raise EbayError("eBay ha restituito una quantità negativa.")
+    return number
+
+
+def _selling_fields(node: ET.Element, *, variation: bool) -> dict:
+    # StartPrice is the fixed price for this variant; CurrentPrice may be the listing minimum.
+    price = node.find("StartPrice" if variation else "SellingStatus/CurrentPrice", _NS)
+    available = _quantity(node, "QuantityAvailable")
+    if available is None:
+        total = _quantity(node, "Quantity")
+        sold = _quantity(node, "SellingStatus/QuantitySold")
+        if total is not None and sold is not None:
+            available = max(total - sold, 0)
+    return {
+        "sku": node.findtext("SKU", "", _NS),
+        "quantity": available,
+        "price": price.text if price is not None else None,
+        "currency": price.get("currencyID") if price is not None else None,
+    }
+
+
+def _active_item(item: ET.Element) -> dict:
+    listing_id = item.findtext("ItemID", "", _NS).strip()
+    if not listing_id:
+        raise EbayError("Risposta eBay incompleta: manca l'ID di un'inserzione.")
+    variations = []
+    for variant in item.findall("Variations/Variation", _NS):
+        specifics = [
+            {"name": pair.findtext("Name", "", _NS),
+             "values": [v.text for v in pair.findall("Value", _NS) if v.text is not None]}
+            for pair in variant.findall("VariationSpecifics/NameValueList", _NS)
+        ]
+        variations.append({**_selling_fields(variant, variation=True), "specifics": specifics})
+    return {
+        "listing_id": listing_id,
+        "title": item.findtext("Title", "", _NS),
+        **_selling_fields(item, variation=False),
+        "variations": variations,
+    }
+
+
+def _parse_active_listings(xml: bytes, page: int = 1, page_size: int = 200) -> dict:
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError as exc:
+        raise EbayError("Impossibile leggere la risposta XML di eBay.") from exc
+    if root.tag != f"{{{_TRADING_NAMESPACE}}}GetMyeBaySellingResponse":
+        raise EbayError("Risposta inattesa alla richiesta di inserzioni attive.")
+    ack = root.findtext("Ack", "", _NS)
+    if ack not in {"Success", "Warning"}:
+        codes = [e.findtext("ErrorCode", "", _NS) for e in root.findall("Errors", _NS)]
+        if {"931", "932"}.intersection(codes):
+            raise _TradingTokenError("eBay ha rifiutato il token venditore.")
+        numeric_codes = ", ".join(code for code in codes[:5] if code.isdecimal())
+        detail = f" (codice {numeric_codes})" if numeric_codes else ""
+        raise EbayError(f"eBay non ha completato la lettura delle inserzioni{detail}.")
+    active = root.find("ActiveList", _NS)
+    result = {"page": page, "page_size": page_size, "total_pages": 0, "total_entries": 0, "items": []}
+    if active is None and page == 1 and ack == "Success":
+        # eBay omits the requested list when the seller has no active listings.
+        return result
+    if active is None:
+        raise EbayError("Risposta eBay incompleta: manca la pagina di inserzioni attive.")
+    total_pages = _quantity(active, "PaginationResult/TotalNumberOfPages")
+    total_entries = _quantity(active, "PaginationResult/TotalNumberOfEntries")
+    if total_pages is None or total_entries is None:
+        raise EbayError("Risposta eBay incompleta: mancano i totali della paginazione.")
+    if total_entries >= 25000 or total_pages > 125:
+        raise EbayError("Raggiunto il limite di lettura eBay. Impossibile verificare l'intero elenco.")
+    result.update(total_pages=total_pages, total_entries=total_entries,
+                  items=[_active_item(item) for item in active.findall("ItemArray/Item", _NS)])
+    return result
+
+
+async def active_listings_page(db, page: int = 1, page_size: int = 200) -> dict:
+    """Read the seller's active My eBay listings, including listings created outside Inventory API."""
+    if type(page) is not int or type(page_size) is not int or not (1 <= page <= 125 and 1 <= page_size <= 200):
+        raise EbayError("Pagina o dimensione della pagina eBay non valida.")
+    body = (
+        f'<GetMyeBaySellingRequest xmlns="{_TRADING_NAMESPACE}">'
+        '<ActiveList><Include>true</Include><Pagination>'
+        f'<EntriesPerPage>{page_size}</EntriesPerPage><PageNumber>{page}</PageNumber>'
+        '</Pagination></ActiveList><HideVariations>false</HideVariations></GetMyeBaySellingRequest>'
+    )
+    headers = {
+        "Content-Type": "text/xml; charset=utf-8",
+        "X-EBAY-API-CALL-NAME": "GetMyeBaySelling",
+        "X-EBAY-API-COMPATIBILITY-LEVEL": "1489",
+        "X-EBAY-API-SITEID": "101",
+    }
+    async with httpx.AsyncClient(timeout=30) as client:
+        for retry in (False, True):
+            headers["X-EBAY-API-IAF-TOKEN"] = await _access_token(db, force_refresh=retry)
+            try:
+                response = await client.post("https://api.ebay.com/ws/api.dll", headers=headers, content=body)
+            except httpx.RequestError as exc:
+                raise EbayError("Connessione a eBay non riuscita. Riprova l'importazione.") from exc
+            if response.status_code == 401 and not retry:
+                continue
+            if response.status_code != 200:
+                raise EbayError(f"Lettura delle inserzioni rifiutata da eBay (HTTP {response.status_code}).")
+            try:
+                return _parse_active_listings(response.content, page, page_size)
+            except _TradingTokenError:
+                if retry:
+                    raise
 
 
 async def list_policies(db) -> dict:

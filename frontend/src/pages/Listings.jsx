@@ -57,7 +57,8 @@ export default function Listings() {
       <div className="flex items-start justify-between gap-6 flex-wrap">
         <div>
           <h2 className="font-heading text-3xl font-semibold tracking-tight">Inserzioni eBay</h2>
-          <p className="text-[#6B7280] mt-1">Inserzioni pubblicate. Stock e prezzo sono allineati dal CSV fornitore ogni ora.</p>
+          <p className="text-[#6B7280] mt-1">Pubblicazioni e simulazioni gestite dal catalogo fornitori.</p>
+          <a className="mt-1 inline-block text-sm font-medium text-[#0053A0] underline" href="/ebay#inserzioni-attive">Consulta le inserzioni importate da eBay</a>
         </div>
         <Button data-testid="listings-resync" onClick={resync} disabled={loading || ending} variant="outline">
           <RefreshCw className={`w-4 h-4 mr-2 ${loading ? "animate-spin" : ""}`} /> Risincronizza

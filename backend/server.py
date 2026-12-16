@@ -26,6 +26,7 @@ load_dotenv(ROOT_DIR / ".env")
 
 import ebay  # noqa: E402  (reads env after load_dotenv)
 import notifier  # noqa: E402
+from active_listings import build_active_listings_router  # noqa: E402
 from auth import build_auth  # noqa: E402
 from bulk_publication import build_bulk_publication_router  # noqa: E402
 from fresh_rows import fresh_products  # noqa: E402
@@ -70,6 +71,11 @@ INDEXES: dict[str, list[IndexModel]] = {
         IndexModel([("created_at", DESCENDING)], name="created_desc"),
     ],
     "ebay_tokens": [IndexModel([("id", ASCENDING)], name="id", unique=True)],
+    "ebay_active_rows": [
+        IndexModel([("batch_id", ASCENDING), ("item.listing_id", ASCENDING)], name="batch_listing"),
+        IndexModel([("staged_at", ASCENDING)], name="staged_at"),
+        IndexModel([("expires_at", ASCENDING)], name="retired_batches", expireAfterSeconds=0),
+    ],
     "ebay_states": [IndexModel([("state", ASCENDING)], name="state", unique=True)],
     "app_config": [IndexModel([("key", ASCENDING)], name="key", unique=True)],
 }
@@ -1174,6 +1180,7 @@ async def cron_sync_stock(
 
 
 # -- Mount & middleware --
+api_router.include_router(build_active_listings_router(db))
 api_router.include_router(build_bulk_publication_router(
     db, _publish_context, _publish_one, _mark_listing_error, log_event, apply_pricing, MOCK_IMAGES, _read_current_rows,
 ))
