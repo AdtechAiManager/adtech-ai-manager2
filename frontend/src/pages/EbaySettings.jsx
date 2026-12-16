@@ -10,6 +10,7 @@ import { toast } from "sonner";
 import { ReadinessChecklist } from "@/components/ReadinessChecklist";
 import { AlertsCard } from "@/components/AlertsCard";
 import { CreateLocationDialog } from "@/components/CreateLocationDialog";
+import { ActiveEbayListings } from "@/components/ActiveEbayListings";
 
 const FIELDS = [
   { key: "merchant_location_key", label: "Magazzino (location)", list: "locations" },
@@ -43,7 +44,7 @@ const StatusBanner = ({ status }) => {
         <Plug className="w-5 h-5 text-[#0053A0] shrink-0" />
         <div className="text-sm">
           <div className="font-semibold">Credenziali OK, account non collegato</div>
-          Collega il tuo account venditore eBay.it per pubblicare inserzioni reali.
+          Collega il tuo account venditore eBay.it per importare le inserzioni attive.
         </div>
       </div>
     );
@@ -85,7 +86,7 @@ export default function EbaySettings() {
   const [locOpen, setLocOpen] = useState(false);
   const [optingIn, setOptingIn] = useState(false);
   const [connectUrl, setConnectUrl] = useState("");
-  const callbackUrl = `${API}/ebay/callback`;
+  const callbackUrl = new URL(`${API}/ebay/callback`, window.location.origin).href;
 
   const load = async () => {
     const { data } = await api.get("/ebay/status");
@@ -194,6 +195,8 @@ export default function EbaySettings() {
       </div>
 
       <StatusBanner status={status} />
+
+      <ActiveEbayListings key={status?.connected ? status.connected_at : "disconnected"} connected={status?.connected && status?.configured} />
 
       <ReadinessChecklist refreshKey={refreshKey} />
 

@@ -5,6 +5,8 @@ import csv
 import hashlib
 import io
 import json
+import re
+from decimal import Decimal
 
 from catalog_fields import additional_fields
 
@@ -39,7 +41,27 @@ def records(text, delimiter, sku_column, skus):
     return matches
 
 
-def _current(previous, match, src, apply_mapping):
+def _sale_fields_for_update(cells, mapping):
+    """Keep the difference between an explicit supplier zero and invalid CSV stock."""
+    invalid = []
+    for field in ("price", "quantity"):
+        column = mapping[field]
+        value = cells[column]
+        if field == "price":
+            value = value.removeprefix("€").removesuffix("€").strip()
+        number = Decimal(value.replace(",", ".")) if re.fullmatch(r"[0-9]{1,16}(?:[.,][0-9]{1,12})?", value) else None
+        valid = number is not None
+        if valid and field == "quantity":
+            valid = number == number.to_integral_value() and number <= 2_147_483_647
+        if valid and field == "price":
+            valid = number > 0
+        if not valid:
+            invalid.append(field)
+            cells[column] = "0"
+    return invalid
+
+
+def _current(previous, match, src, apply_mapping, for_update=False):
     if isinstance(match, str):
         return None, match
     if not match:
@@ -52,7 +74,11 @@ def _current(previous, match, src, apply_mapping):
         return None, "Titolo assente nella riga CSV."
     # Apply existing price rules and parsing to a separate copy. Keep the
     # source row intact for the seller and hash the entire record at review.
-    mapped = apply_mapping({k: v.strip() for k, v in raw.items()}, src, number - 2)
+    cells = {k: v.strip() for k, v in raw.items()}
+    invalid = _sale_fields_for_update(cells, mapping) if for_update else []
+    mapped = apply_mapping(cells, src, number - 2)
+    if for_update:
+        mapped["invalid_sale_fields"] = invalid
     mapped.update(additional_fields(raw, mapping))
     if mapped["sku"] != previous["sku"]:
         return None, "Il codice nella riga non coincide con il prodotto selezionato."
@@ -75,7 +101,7 @@ def _current(previous, match, src, apply_mapping):
     return item, ""
 
 
-async def fresh_products(products, db, source_text, source_model, detect_delimiter, apply_mapping):
+async def fresh_products(products, db, source_text, source_model, detect_delimiter, apply_mapping, *, for_update=False):
     groups = defaultdict(list)
     for product in products:
         groups[product["source_id"]].append(product)
@@ -96,7 +122,7 @@ async def fresh_products(products, db, source_text, source_model, detect_delimit
             message = "Lettura del CSV non riuscita. Riprova prima di pubblicare."
         else:
             for product in group:
-                row, error = _current(product, matches.get(product["sku"]), src, apply_mapping)
+                row, error = _current(product, matches.get(product["sku"]), src, apply_mapping, for_update)
                 if error:
                     errors[product["id"]] = error
                 else:

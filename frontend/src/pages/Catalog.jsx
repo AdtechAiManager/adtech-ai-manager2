@@ -9,9 +9,15 @@ import { toast } from "sonner";
 import { CatalogFilters } from "@/components/CatalogFilters";
 import { AspectFillDialog } from "@/components/AspectFillDialog";
 import { BulkUpload } from "@/components/BulkUpload";
+import { UpdateEbayListing } from "@/components/UpdateEbayListing";
+import { compareCatalog } from "@/lib/catalogComparison";
 
 const MAX_ROWS = 300;
 const MAX_SUGGEST = 50;
+const MATCH_LABELS = {
+  present: "Già su eBay", absent: "Nuovo candidato", ambiguous: "Da verificare", unknown: "Non verificato",
+};
+const SNAPSHOT_MAX_AGE = 15 * 60 * 1000;
 
 export default function Catalog() {
   const [products, setProducts] = useState([]);
@@ -22,6 +28,46 @@ export default function Catalog() {
   const [suggest, setSuggest] = useState({});
   const [suggesting, setSuggesting] = useState(false);
   const [fillFor, setFillFor] = useState(null);
+  const [comparison, setComparison] = useState(null);
+  const [checkVersion, setCheckVersion] = useState(0);
+  const [updating, setUpdating] = useState(null);
+  const checked = comparison?.products === products ? comparison : null;
+
+  useEffect(() => {
+    if (!products.length) return undefined;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let pending = false;
+    let timer;
+    async function check() {
+      if (pending || signal.aborted) return;
+      clearTimeout(timer);
+      pending = true;
+      const progress = (message) => {
+        if (!signal.aborted) setComparison({ products, message });
+      };
+      progress("Confronto con le inserzioni attive…");
+      try {
+        const result = await compareCatalog(products.map((p) => p.id), signal, progress);
+        if (signal.aborted) return;
+        setComparison({ products, ...result });
+        const expires = Date.parse(result.importedAt) + SNAPSHOT_MAX_AGE;
+        const delay = Number.isFinite(expires) ? Math.max(1000, expires - Date.now() + 1000) : SNAPSHOT_MAX_AGE;
+        timer = setTimeout(() => { if (!document.hidden) check(); }, delay);
+      } catch (e) {
+        if (!signal.aborted) setComparison({ products, error: formatApiError(e, "Confronto con eBay non disponibile.") });
+      } finally {
+        pending = false;
+      }
+    }
+    check();
+    window.addEventListener("focus", check);
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+      window.removeEventListener("focus", check);
+    };
+  }, [products, checkVersion]);
 
   const refreshOne = async (id, withAlternatives = false) => {
     const { data } = await api.post("/products/suggest-categories", { product_ids: [id], alternatives: withAlternatives });
@@ -42,6 +88,9 @@ export default function Catalog() {
       && (!filters.available || p.quantity > 0));
   }, [products, q, filters]);
   const bulkScope = filtered.filter((p) => selected.has(p.id));
+
+  const canPublish = (product) => checked?.rows?.get(product.id)?.status === "absent";
+  const publishable = bulkScope.filter(canPublish);
 
   const changeCategory = async (p, el) => {
     const name = el.options[el.selectedIndex].text.split(" (")[0];
@@ -105,7 +154,7 @@ export default function Catalog() {
           <h2 className="font-heading text-3xl font-semibold tracking-tight">Catalogo prodotti</h2>
           <p className="text-[#6B7280] mt-1">Controlla la bozza di un articolo o seleziona più prodotti per prepararli insieme.</p>
         </div>
-        <BulkUpload products={bulkScope} disabled={suggesting} onFinished={afterPublication} onSaved={refreshCatalog} />
+        <BulkUpload products={publishable} disabled={suggesting} onFinished={afterPublication} onSaved={refreshCatalog} />
       </div>
       <div className="flex items-center justify-between gap-3 flex-wrap">
         <div className="relative w-full sm:w-[260px]">
@@ -125,6 +174,7 @@ export default function Catalog() {
       <div className="flex items-center justify-between gap-3 flex-wrap">
         <span data-testid="cat-count" className="text-xs text-[#6B7280]">
           {filtered.length} prodotti · {bulkScope.length} selezionati
+          {bulkScope.length > 0 && ` · ${publishable.length} nuovi da pubblicare`}
           {selected.size > bulkScope.length && ` · ${selected.size - bulkScope.length} fuori filtro esclusi`}
           {selected.size > 0 && <button className="ml-3 text-[#0053A0] hover:underline" onClick={() => setSelected(new Set())}>Azzera selezione</button>}
         </span>
@@ -137,6 +187,18 @@ export default function Catalog() {
         )}
       </div>
 
+      {products.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 text-sm text-gray-600">
+          {checked?.error ? (
+            <><span role="alert">{checked.error}</span><Button variant="outline" size="sm" onClick={() => setCheckVersion((value) => value + 1)}>Ricontrolla eBay</Button></>
+          ) : !checked?.rows ? (
+            <span role="status">{checked?.message || "Confronto con le inserzioni attive…"}</span>
+          ) : (
+            <><span>Inserzioni eBay verificate il {new Date(checked.importedAt).toLocaleString("it-IT")}.</span>
+              {checked.unidentified > 0 && <span>{checked.unidentified} inserzioni con dati identificativi incompleti.</span>}</>
+          )}
+        </div>
+      )}
       <div className="bg-white border border-[#E5E7EB] rounded-xl overflow-hidden">
         {filtered.length === 0 ? (
           <div className="p-16 text-center">
@@ -155,13 +217,16 @@ export default function Catalog() {
                   <th className="px-4 py-3 text-left font-semibold">Prodotto</th>
                   <th className="px-4 py-3 text-left font-semibold">SKU</th>
                   <th className="px-4 py-3 text-left font-semibold">Categoria eBay</th>
-                  <th className="px-4 py-3 text-right font-semibold">Prezzo eBay</th>
+                  <th className="px-4 py-3 text-right font-semibold">Prezzo catalogo</th>
                   <th className="px-4 py-3 text-right font-semibold">Stock</th>
                   <th className="px-4 py-3 text-left font-semibold">Stato eBay</th>
                 </tr>
               </thead>
               <tbody>
-                {visible.map((p) => (
+                {visible.map((p) => {
+                  const result = checked?.rows?.get(p.id);
+                  const match = result?.status === "present" ? result.match : null;
+                  return (
                   <tr key={p.id} data-testid={`cat-row-${p.id}`} className="border-t border-[#F3F4F6] row-hover">
                     <td className="px-4 py-3">
                       <Checkbox data-testid={`cat-check-${p.id}`} aria-label={`Seleziona ${p.sku}`} checked={selected.has(p.id)} onCheckedChange={() => toggle(p.id)} />
@@ -172,8 +237,8 @@ export default function Catalog() {
                         <div className="min-w-0">
                           <div className="font-semibold truncate max-w-[340px]">{p.title}</div>
                           {(p.category || p.brand) && <div className="text-xs text-[#6B7280] truncate">{[p.brand, p.category].filter(Boolean).join(" · ")}</div>}
-                          {!p.published && (
-                            <BulkUpload single products={[p]} disabled={suggesting} onFinished={refreshCatalog} onSaved={refreshCatalog} />
+                          {((!result && !p.published) || result?.status === "absent") && (
+                            <BulkUpload single products={[p]} disabled={suggesting || !canPublish(p)} onFinished={refreshCatalog} onSaved={refreshCatalog} />
                           )}
                         </div>
                       </div>
@@ -210,19 +275,34 @@ export default function Catalog() {
                       <span className={p.quantity === 0 ? "text-[#EF4444] font-semibold" : "font-semibold"}>{p.quantity}</span>
                     </td>
                     <td className="px-4 py-3">
-                      {p.published ? (
-                        <Badge className="bg-[#DCFCE7] text-[#15803D] hover:bg-[#DCFCE7] border-0">Pubblicato</Badge>
-                      ) : (
-                        <Badge variant="outline" className="text-[#6B7280]">Non pubblicato</Badge>
+                      <Badge variant="outline" className={match ? "text-emerald-700" : "text-gray-700"}>
+                        {MATCH_LABELS[result?.status] || MATCH_LABELS.unknown}
+                      </Badge>
+                      {result?.reason && <div className="mt-1 max-w-xs text-xs text-gray-600">{result.reason}</div>}
+                      {!!result?.listing_ids?.length && (
+                        <div className="mt-1 flex flex-wrap gap-x-2 text-xs">
+                          {result.listing_ids.map((id) => <a key={id} href={`https://www.ebay.it/itm/${encodeURIComponent(id)}`}
+                            target="_blank" rel="noopener noreferrer" className="text-[#0053A0] underline">Oggetto {id}</a>)}
+                        </div>
+                      )}
+                      {match && (
+                        <button type="button" className="mt-1 block text-left text-xs font-semibold text-[#0053A0] underline"
+                          onClick={() => setUpdating({ product: p, match })}>Aggiorna su eBay</button>
                       )}
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
         )}
       </div>
+      {updating && <UpdateEbayListing product={updating.product} match={updating.match} onClose={() => setUpdating(null)} onUpdated={() => {
+        setUpdating(null);
+        toast.success("Inserzione aggiornata su eBay");
+        setCheckVersion((value) => value + 1);
+      }} />}
       <AspectFillDialog product={fillFor} missing={fillFor ? suggest[fillFor.id]?.missing_detail || [] : []} open={!!fillFor}
         onOpenChange={(v) => !v && setFillFor(null)} onSaved={() => fillFor && refreshOne(fillFor.id)} />
     </div>

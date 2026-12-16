@@ -13,12 +13,16 @@ from pydantic import BaseModel, Field
 
 import ebay
 from listing_draft import listing_product, prepare_listing
-from listing_copy import make_copy
+from listing_copy import clean_ean, make_copy
 
 
 class PreviewRequest(BaseModel):
     product_ids: list[str] = Field(min_length=1, max_length=2000)
     single: bool = False
+
+
+class PublicationCheckFailed(Exception):
+    """A read-only check stopped publication before any marketplace write."""
 
 
 class ReviewedItem(BaseModel):
@@ -41,13 +45,13 @@ def _key(value):
     return " ".join(value.casefold().split())
 
 
-def _snapshot(product, source, settings, draft, previous, digest=None):
+def _snapshot(product, source, settings, draft, previous, digest, snapshot_id):
     # A stock refresh with identical values does not invalidate a review.
     sale = {k: v for k, v in product.items() if k != "updated_at"}
     # Search volumes and lookup messages are informational. The full set of
     # actual values, description and all sale inputs still have to match.
     content = {k: v for k, v in draft.items() if k not in {"specifics", "manufacturer"}}
-    data = json.dumps([sale, source, settings, content, previous, digest], sort_keys=True, separators=(",", ":"))
+    data = json.dumps([sale, source, settings, content, previous, digest, snapshot_id], sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(data.encode()).hexdigest()
 
 
@@ -64,8 +68,8 @@ def _positive(value):
     return isinstance(value, (int, float)) and math.isfinite(value) and value > 0
 
 
-def build_bulk_publication_router(db, publish_context, publish_one, mark_error, log_event, apply_pricing, mock_images,
-                                  read_current_rows):
+def build_bulk_publication(db, publish_context, publish_one, mark_error, log_event, apply_pricing, mock_images,
+                           read_current_rows, *, check_products=None, current_snapshot_identity=None):
     router = APIRouter(prefix="/products")
 
     async def review(ids, single=False, sale_rows=None):
@@ -78,32 +82,45 @@ def build_bulk_publication_router(db, publish_context, publish_one, mark_error, 
         # Check collisions outside the selected filters too, without loading other descriptions or CSV URLs.
         products, others, history, rules = await asyncio.gather(
             db.products.find({"id": {"$in": ids}}, {"_id": 0}).to_list(None),
-            db.products.find({"id": {"$nin": ids}}, {**IDENTITY, "brand": 1, "mpn": 1}).to_list(None),
+            db.products.find({"id": {"$nin": ids}}, {**IDENTITY, "brand": 1, "mpn": 1, "ean": 1}).to_list(None),
             db.listings.find({}, HISTORY).to_list(None),
             db.csv_sources.find({}, RULE_FIELDS).to_list(None),
         )
         stored = {p["id"]: p for p in products}
         by_id, file_errors = await read_current_rows(products)
-        if sale_rows is not None:
-            sale_rows.update(by_id)
         products = [by_id.get(p["id"], p) for p in products]
+        if check_products is None or current_snapshot_identity is None:
+            raise HTTPException(409, "Verifica delle inserzioni attive eBay non disponibile.")
+        missing_check = "Presenza su eBay da verificare. Aggiorna il controllo delle inserzioni attive."
+        try:
+            comparison = await check_products(products)
+        except HTTPException as exc:
+            if exc.status_code != 409:
+                raise
+            comparison = {}
+            missing_check = str(exc.detail)
+        snapshot_id = comparison.get("snapshot_id") if comparison.get("status") == "ready" else None
+        matches = {row["id"]: row for row in comparison.get("items", [])}
         sources = {s["id"]: s for s in rules}
-        # A previous local validation failure occurred before the first offer request.
-        # Only the single-item flow may retry it or explicitly relist an ended offer.
-        previous = None
+        # Mock rows may be replaced by a first live offer only after checking the actual account.
+        previous_by_id = {h["product_id"]: h for h in history if h.get("mode") == "mock"}
+        history = [h for h in history if h.get("mode") != "mock"]
         if single:
             old = next((h for h in history if h["product_id"] == ids[0] and h.get("mode") == "live"), None)
             if old and (old["status"] == "ENDED" or (
                 old["status"] == "ERROR" and not old.get("offer_id") and
                 (old.get("error") or "").startswith(("Mancano caratteristiche obbligatorie", "Manca la categoria eBay", "Manca una foto reale"))
             )):
-                previous = old
+                previous_by_id[old["product_id"]] = old
                 history.remove(old)
+        if sale_rows is not None:
+            sale_rows.update({pid: (row, previous_by_id.get(pid), snapshot_id) for pid, row in by_id.items()})
         listed = {h["product_id"] for h in history}
         all_rows = products + others + history
         skus = Counter(_key(p["sku"]) for p in all_rows)
         history_titles = {_key(h["title"][:80]) for h in history}
         titles = Counter(_key(p["title"][:80]) for p in products + others)
+        catalog_eans = Counter(clean_ean(p.get("ean")) for p in products + others)
         # A long shared prefix can hide the actual variant (e.g. model code and colour).
         # Only disambiguate these cases when the final titles really differ.
         collisions = {_key(p["title"][:80]) for p in products
@@ -115,14 +132,24 @@ def build_bulk_publication_router(db, publish_context, publish_one, mark_error, 
         def exclusion(p, rule):
             if not p:
                 return "Prodotto non trovato"
-            if p.get("published") or p["id"] in listed:
-                return "Già pubblicato o presente nello storico delle inserzioni"
+            match = matches.get(p["id"], {})
+            if not snapshot_id:
+                return missing_check
+            if match.get("status") != "absent":
+                return match.get("reason") or missing_check
+            if p["id"] in listed:
+                return "Presente nello storico del gestionale. Verifica l’esito prima di pubblicare."
+            if p.get("published") and (previous_by_id.get(p["id"]) or {}).get("mode") != "mock":
+                return "Il catalogo segnala una pubblicazione precedente. Verifica l’inserzione."
             if p.get("bulk_pending"):
                 return "Tentativo in corso o da verificare su eBay"
             if not _positive(p.get("quantity")):
                 return "Esaurito"
             if not p["sku"].strip() or skus[_key(p["sku"])] != 1:
                 return "SKU mancante o duplicato"
+            ean = clean_ean(p.get("ean"))
+            if ean and catalog_eans[ean] > 1:
+                return "Lo stesso EAN identifica più righe del catalogo. Verifica gli SKU."
             prefix = _key(p["title"][:80])
             if not prefix or prefix in history_titles or (titles[prefix] > 1 and len(p["title"]) <= 80):
                 return "Titolo eBay mancante o duplicato nei primi 80 caratteri"
@@ -143,12 +170,17 @@ def build_bulk_publication_router(db, publish_context, publish_one, mark_error, 
             product = by_id[item["id"]]
             async with gate:
                 draft = await prepare_listing(product, settings)
-            item.update(title=draft["title"], draft=draft, relist=bool(previous and previous["status"] == "ENDED"))
+            previous = previous_by_id.get(item["id"])
+            relist = bool(previous and previous.get("mode") == "live" and previous["status"] == "ENDED")
+            item.update(title=draft["title"], draft=draft, relist=relist)
             item["reason"] = " ".join(draft["issues"])
             if _key(product["title"][:80]) in collisions and variants[_key(draft["title"])] != 1:
                 item["reason"] = "Titolo preparato duplicato. Verifica la variante."
             if not item["reason"]:
-                item["snapshot"] = _snapshot(stored[item["id"]], sources[product["source_id"]], settings, draft, previous, product.get("csv_digest"))
+                item["snapshot"] = _snapshot(
+                    stored[item["id"]], sources[product["source_id"]], settings, draft,
+                    previous, product.get("csv_digest"), snapshot_id,
+                )
 
         items = []
         seen = set()
@@ -181,16 +213,21 @@ def build_bulk_publication_router(db, publish_context, publish_one, mark_error, 
     async def preview(body: PreviewRequest):
         return await review(body.product_ids, body.single)
 
-    async def submit(item, row, current):
+    async def submit(row, expected_snapshot, sale_data):
+        pid = row["id"]
         changed = "Dati modificati dopo l'anteprima. Aggiorna l'anteprima."
-        if row["reason"] or item.snapshot != row["snapshot"]:
+        if row["reason"] or expected_snapshot != row["snapshot"]:
             return {"status": "skipped", "reason": row["reason"] or changed}
 
         # Atomic across workers. An interrupted sale stays blocked until checked,
         # since eBay may have accepted it even if no response reached this worker.
+        current, previous_at_review, snapshot_id = sale_data
+        claim = {"id": pid, "bulk_pending": {"$exists": False}}
+        if (previous_at_review or {}).get("mode") != "mock":
+            claim["published"] = {"$ne": True}
         product = await db.products.find_one_and_update(
-            {"id": item.id, "published": {"$ne": True}, "bulk_pending": {"$exists": False}},
-            {"$set": {"bulk_pending": item.snapshot}}, projection={"_id": 0},
+            claim,
+            {"$set": {"bulk_pending": expected_snapshot}}, projection={"_id": 0},
         )
         if not product:
             return {"status": "skipped", "reason": "Prodotto indisponibile o già in elaborazione"}
@@ -201,35 +238,47 @@ def build_bulk_publication_router(db, publish_context, publish_one, mark_error, 
             except HTTPException as exc:
                 return {"status": "skipped", "reason": str(exc.detail)}
             source = await db.csv_sources.find_one({"id": product["source_id"]}, RULE_FIELDS)
-            previous = await db.listings.find_one({"product_id": item.id}, HISTORY)
-            if mode != "live" or not source or item.snapshot != _snapshot(product, source, settings, row["draft"], previous, current.get("csv_digest")):
+            previous = await db.listings.find_one({"product_id": pid}, HISTORY)
+            if mode != "live" or not source or expected_snapshot != _snapshot(
+                product, source, settings, row["draft"], previous, current.get("csv_digest"), snapshot_id,
+            ):
                 return {"status": "skipped", "reason": changed}
+            try:
+                if await current_snapshot_identity() != snapshot_id:
+                    return {"status": "skipped", "reason": "Controllo eBay cambiato. Aggiorna l’anteprima."}
+            except HTTPException as exc:
+                if exc.status_code != 409:
+                    raise
+                return {"status": "skipped", "reason": str(exc.detail)}
             release = False
             try:
                 listing = await publish_one(listing_product(current, row["draft"]), mode, settings)
                 result = {"status": "published", "item_id": listing.ebay_item_id}
+            except PublicationCheckFailed as exc:
+                release = True
+                return {"status": "skipped", "reason": str(exc)}
             except Exception as exc:
                 reason = "Pubblicazione non confermata. Verifica l'inserzione su eBay."
                 if isinstance(exc, ebay.EbayError):
                     reason = str(exc)[:500]
                 else:
-                    logging.getLogger(__name__).exception("Pubblicazione non confermata per %s", item.id)
+                    logging.getLogger(__name__).exception("Pubblicazione non confermata per %s", pid)
                 await mark_error(product, reason)
                 result = {"status": "error", "reason": reason}
             release = True  # success or failure is now recorded in listings
             return result
         finally:
             if release:
-                await db.products.update_one({"id": item.id, "bulk_pending": item.snapshot}, {"$unset": {"bulk_pending": ""}})
+                await db.products.update_one({"id": pid, "bulk_pending": expected_snapshot}, {"$unset": {"bulk_pending": ""}})
 
-    @router.post("/bulk-publish-new")
-    async def publish(body: PublishRequest):
+    async def publish_checked(ids, single=False, *, expected_snapshots=None):
         sale_rows = {}
-        rows = (await review([item.id for item in body.items], body.single, sale_rows))["items"]
+        rows = (await review(ids, single, sale_rows))["items"]
         results, published, errors = [], [], []
-        for item, row in zip(body.items, rows):
-            result = await submit(item, row, sale_rows.get(item.id))
-            results.append({"id": item.id, **result})
+        for index, row in enumerate(rows):
+            snapshot = row["snapshot"] if expected_snapshots is None else expected_snapshots[index]
+            result = await submit(row, snapshot, sale_rows.get(row["id"]))
+            results.append({"id": row["id"], **result})
             if result["status"] == "published":
                 published.append(result["item_id"])
             elif result["status"] == "error":
@@ -240,4 +289,14 @@ def build_bulk_publication_router(db, publish_context, publish_one, mark_error, 
                         {"mode": "live", "items": published, "errors": errors, "skipped": skipped})
         return {"results": results}
 
+    @router.post("/bulk-publish-new")
+    async def publish(body: PublishRequest):
+        return await publish_checked([item.id for item in body.items], body.single,
+                                     expected_snapshots=[item.snapshot for item in body.items])
+
+    return router, publish_checked
+
+
+def build_bulk_publication_router(*args, **kwargs):
+    router, _ = build_bulk_publication(*args, **kwargs)
     return router

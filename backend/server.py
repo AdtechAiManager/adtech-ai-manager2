@@ -9,6 +9,7 @@ import secrets as pysecrets
 import uuid
 from contextlib import suppress
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -25,9 +26,13 @@ ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
 
 import ebay  # noqa: E402  (reads env after load_dotenv)
+import ebay_catalog_update  # noqa: E402
 import notifier  # noqa: E402
+from active_listings import build_active_listings_router  # noqa: E402
+from catalog_matches import check_products, current_snapshot_identity  # noqa: E402
+from catalog_reconciliation import build_catalog_reconciliation_router  # noqa: E402
 from auth import build_auth  # noqa: E402
-from bulk_publication import build_bulk_publication_router  # noqa: E402
+from bulk_publication import PublicationCheckFailed, build_bulk_publication  # noqa: E402
 from fresh_rows import fresh_products  # noqa: E402
 from listing_draft import listing_product, prepare_listing  # noqa: E402
 from location_management import build_location_management_router  # noqa: E402
@@ -60,6 +65,7 @@ INDEXES: dict[str, list[IndexModel]] = {
     "products": [
         IndexModel([("id", ASCENDING)], name="id", unique=True),
         IndexModel([("source_id", ASCENDING), ("sku", ASCENDING)], name="src_sku", unique=True),
+        IndexModel([("sku", ASCENDING)], name="sku"),
     ],
     "listings": [
         IndexModel([("id", ASCENDING)], name="id", unique=True),
@@ -70,6 +76,11 @@ INDEXES: dict[str, list[IndexModel]] = {
         IndexModel([("created_at", DESCENDING)], name="created_desc"),
     ],
     "ebay_tokens": [IndexModel([("id", ASCENDING)], name="id", unique=True)],
+    "ebay_active_rows": [
+        IndexModel([("batch_id", ASCENDING), ("item.listing_id", ASCENDING)], name="batch_listing"),
+        IndexModel([("staged_at", ASCENDING)], name="staged_at"),
+        IndexModel([("expires_at", ASCENDING)], name="retired_batches", expireAfterSeconds=0),
+    ],
     "ebay_states": [IndexModel([("state", ASCENDING)], name="state", unique=True)],
     "app_config": [IndexModel([("key", ASCENDING)], name="key", unique=True)],
 }
@@ -167,6 +178,7 @@ class Product(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     source_id: str
     sku: str
+    sku_generated: Optional[bool] = None
     title: str
     cost_price: float = 0.0
     price: float = 0.0
@@ -321,6 +333,7 @@ def apply_mapping(row: dict, src: "CsvSource", idx: int) -> dict:
 
     return {
         "sku": g(mapping.sku) or f"SKU-{idx+1:05d}",
+        "sku_generated": not bool(g(mapping.sku)),
         "title": g(mapping.title) or f"Prodotto {idx+1}",
         "cost_price": to_float(g(mapping.price)),
         "price": apply_pricing(to_float(g(mapping.price)), src.markup_pct, src.rounding),
@@ -735,6 +748,10 @@ async def _read_current_rows(products):
     return await fresh_products(products, db, source_text, CsvSource, detect_delimiter, apply_mapping)
 
 
+async def _read_reconciliation_rows(products):
+    return await fresh_products(products, db, source_text, CsvSource, detect_delimiter, apply_mapping, for_update=True)
+
+
 async def _publish_one(product: dict, mode: str, settings: dict) -> Listing:
     existing = await db.listings.find_one({"product_id": product["id"]}, {"_id": 0})
     if mode == "live" and not product.get("_prepared") and not product.get("published"):
@@ -761,6 +778,12 @@ async def _publish_one(product: dict, mode: str, settings: dict) -> Listing:
         if not product.get("_prepared"):
             product = await _auto_category(product, settings)
             product, _ = await _complete_aspects(product, ebay.resolve_category(product, settings)) if ebay.resolve_category(product, settings) else (product, [])
+        try:
+            await ebay_catalog_update.check_publish_sku(
+                db, product["sku"], ended_offer_id=prev_offer if (existing or {}).get("status") == "ENDED" else None,
+            )
+        except ebay.EbayError as exc:
+            raise PublicationCheckFailed(str(exc)) from exc
         res = await ebay.publish(db, product, settings, prev_offer)
         base["offer_id"] = res["offer_id"]
         item_id = res.get("listing_id") or (existing or {}).get("ebay_item_id") or res["offer_id"]
@@ -804,6 +827,18 @@ async def _publish_context() -> tuple[str, dict]:
 @api_router.post("/products/bulk-publish")
 async def bulk_publish(payload: BulkPublish):
     mode, settings = await _publish_context()
+    if mode == "live":
+        outcome = await publish_checked(payload.product_ids)
+        results = outcome["results"]
+        item_ids = [r["item_id"] for r in results if r["status"] == "published"]
+        failed = [r for r in results if r["status"] == "error"]
+        rows = await db.products.find({"id": {"$in": [r["id"] for r in failed]}}, {"id": 1, "sku": 1}).to_list(None)
+        skus = {row["id"]: row["sku"] for row in rows}
+        return {
+            "published": len(item_ids), "ebay_item_ids": item_ids, "mode": mode,
+            "errors": [{"sku": skus.get(r["id"], ""), "error": r["reason"]} for r in failed],
+            "skipped": [r for r in results if r["status"] == "skipped"],
+        }
     published: List[str] = []
     errors: List[dict] = []
     for pid in payload.product_ids:
@@ -832,6 +867,12 @@ async def publish_one(product_id: str):
     if not prod:
         raise HTTPException(404, "Product not found")
     mode, settings = await _publish_context()
+    if mode == "live":
+        outcome = await publish_checked([product_id], single=True)
+        result = outcome["results"][0]
+        if result["status"] != "published":
+            raise HTTPException(409 if result["status"] == "skipped" else 502, result["reason"])
+        return await db.listings.find_one({"product_id": product_id}, {"_id": 0})
     try:
         listing = await _publish_one(prod, mode, settings)
     except ebay.EbayError as exc:
@@ -1174,9 +1215,13 @@ async def cron_sync_stock(
 
 
 # -- Mount & middleware --
-api_router.include_router(build_bulk_publication_router(
+api_router.include_router(build_active_listings_router(db))
+api_router.include_router(build_catalog_reconciliation_router(db, _read_reconciliation_rows))
+bulk_router, publish_checked = build_bulk_publication(
     db, _publish_context, _publish_one, _mark_listing_error, log_event, apply_pricing, MOCK_IMAGES, _read_current_rows,
-))
+    check_products=partial(check_products, db), current_snapshot_identity=partial(current_snapshot_identity, db),
+)
+api_router.include_router(bulk_router)
 app.include_router(auth_router)
 app.include_router(build_location_management_router(db, require_user))
 app.include_router(public_router)
