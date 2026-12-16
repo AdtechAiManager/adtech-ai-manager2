@@ -48,7 +48,16 @@ class SamsungTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(values["Capacità della batteria"], ["5000 mAh"])
         self.assertEqual(values["Connettività"], ["Wi-Fi", "Bluetooth", "USB tipo C"])
         self.assertEqual(values["RAM"], ["8 GB"])
-        self.assertFalse({"Colore", "Capacità di memorizzazione", "Slot scheda SIM"} & values.keys())
+        self.assertEqual(values["Slot scheda SIM"], ["Dual-SIM"])
+        self.assertFalse({"Colore", "Capacità di memorizzazione"} & values.keys())
+
+    async def test_marketing_mpn_still_requires_exact_device_variant(self):
+        url, values = await lookup_samsung({**PHONE, "mpn": "A17"}, AsyncMock(side_effect=[INDEX, page()]))
+        self.assertEqual(url, URL)
+        self.assertEqual(values["RAM"], ["8 GB"])
+        self.assertEqual(await lookup_samsung({**PHONE, "mpn": "A18"}, AsyncMock()), ("", {}))
+        self.assertEqual(await lookup_samsung({**PHONE, "mpn": "A17"},
+                         AsyncMock(side_effect=[INDEX, page().replace(">256<", ">128<")])), ("", {}))
 
     async def test_model_code_query_is_exact_and_has_no_store_fields(self):
         read = AsyncMock(side_effect=[INDEX, page()])

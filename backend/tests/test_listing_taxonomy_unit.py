@@ -151,3 +151,13 @@ class PrepareTaxonomyTests(unittest.IsolatedAsyncioTestCase):
         self.best.side_effect = ebay.EbayError("Temporaneamente non disponibile")
         with self.assertRaises(ebay.EbayError):
             await taxonomy.prepare_taxonomy(product, {})
+
+    async def test_full_phone_model_takes_priority_over_generic_series_and_measure_is_not_a_code(self):
+        self.aspects.return_value = [attr("Modello", ["Samsung Galaxy", "Samsung Galaxy A17"])]
+        result = await taxonomy.prepare_taxonomy({**PHONE, "ebay_category_id": "9355"}, {})
+        self.assertEqual(result["aspects"]["Modello"], ["Samsung Galaxy A17 5G"])
+        self.aspects.return_value = [attr("Tipo"), attr("Potenza")]
+        iron = {"title": "FERRO DA STIRO ACCIAIO INOX A VAPORE ARIETE 2200W 6215 BIANCO/VIOLA",
+                "brand": "ARIETE", "ebay_category_id": "43513"}
+        result = await taxonomy.prepare_taxonomy(iron, {})
+        self.assertEqual(result["aspects"], {"Tipo": ["Ferro da stiro a vapore"], "Potenza": ["2200W"]})

@@ -279,7 +279,7 @@ async def lookup_official(product):
     if host.startswith("www."):
         hosts.add(host[4:])
     key = ("verified", site, brand, product.get("mpn"), product.get("ean"), product.get("title"),
-           product.get("manufacturer_url"))
+           product.get("manufacturer_url"), product.get("source_id"), product.get("sku"), product.get("csv_digest"))
     try:
         async with httpx.AsyncClient(headers={"User-Agent": _AGENT + "/1.0", "Accept-Language": "it-IT,it;q=0.9"},
                                      timeout=httpx.Timeout(4, connect=2.5), follow_redirects=False) as client:

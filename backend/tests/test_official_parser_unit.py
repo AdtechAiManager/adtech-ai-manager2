@@ -54,6 +54,16 @@ class OfficialParserTests(unittest.TestCase):
                          {"Potenza": ["2200 W"], "Peso prodotto": ["1.14 kg"]})
         self.assertEqual(parse_official_page(html, PHONE), {})
 
+    def test_exact_gtin_for_two_tone_article_does_not_allow_another_colour(self):
+        product = {"title": "FERRO DA STIRO ACCIAIO INOX A VAPORE ARIETE 2200W 6215 BIANCO/VIOLA",
+                   "brand": "Ariete", "ean": "8003705107342", "mpn": ""}
+        html = table([("EAN", product["ean"]), ("Potenza", "2200 W")])
+        self.assertEqual(parse_official_page(html, product), {"Potenza": ["2200 W"]})
+        for color in ("White", "Viola", "Bianco/Viola", "White / Purple"):
+            self.assertIn("Potenza", parse_official_page(html + table([("Colore", color)]), product))
+        for color in ("Red", "Bianco/Nero", "Bianco oppure Viola"):
+            self.assertEqual(parse_official_page(html + table([("Colore", color)]), product), {})
+
     def test_recommendations_and_nested_products_cannot_identify_page(self):
         pairs = table([("EAN", PHONE["ean"]), ("Potenza", "18 W")])
         for page in [script({"@type": "ItemList", "itemListElement": [MATCH]}),
@@ -85,22 +95,36 @@ class OfficialParserTests(unittest.TestCase):
                      script(MATCH) + table([("Storage", "256 GB"), ("Memoria interna", "128 GB")])]:
             self.assertEqual(parse_official_page(page, PHONE), {})
 
-    def test_model_only_fallback_limited_to_shared_technical_properties(self):
-        html = script({"@type": "Product", "name": "Lavazza A Modo Mio Jolie Evo", "brand": "Lavazza"})
-        html += table([("Potenza", "1250 W"), ("Colore", "Bianco"), ("Capacità del serbatoio", "0.6 l"),
-                       ("Memoria interna", "128 GB"), ("Quantità", "1"), ("RAM", "4 GB")])
+    def test_name_photo_or_same_colour_cannot_replace_identifiers(self):
+        html = script({"@type": "Product", "name": "Lavazza A Modo Mio Jolie Evo", "brand": "Lavazza",
+                       "image": "https://example.test/nero.jpg"})
+        html += table([("Potenza", "1250 W"), ("Capacità del serbatoio", "0.6 l")])
         maker = {"brand": "LAVAZZA", "title": "MACCHINA DA CAFFE' A MODO MIO LAVAZZA JOLIE EVO BLACK"}
-        self.assertEqual(parse_official_page(html, maker), {"Potenza": ["1250 W"], "Capacità del serbatoio": ["0.6 l"]})
-        for name in ("JOLIE PLUS EVO", "JOLIE", "JOLIE EVO PRO", "JOLIE EVO 2020"):
-            self.assertEqual(parse_official_page(html, {**maker, "title": maker["title"].replace("JOLIE EVO", name)}), {})
-        self.assertEqual(parse_official_page(html + table([("MPN", "OTHER")]), maker), {})
-
-    def test_exact_complete_model_when_brand_only_in_catalog_title(self):
+        self.assertEqual(parse_official_page(html, maker), {})
+        self.assertEqual(parse_official_page(html + table([("Colore", "Nero")]), maker), {})
+        self.assertEqual(parse_official_page(html, {**maker, "mpn": "X-21B", "ean": PHONE["ean"]}), {})
         page = script({"@type": "Product", "name": "Amico Favoloso"}) + table([("Bluetooth", "Sì"), ("Dual Sim", "Sì")])
         phone = {"brand": "BRONDI", "title": "CELLULARE BRONDI AMICO FAVOLOSO BLACK ITALIA"}
-        self.assertEqual(parse_official_page(page, phone), {"Bluetooth": ["Sì"], "Dual Sim": ["Sì"]})
-        for title in ("CELLULARE BRONDI AMICO FAVOLOSO PLUS", "COVER PER BRONDI AMICO FAVOLOSO", "AMICO FAVOLOSO"):
-            self.assertEqual(parse_official_page(page, {**phone, "title": title}), {})
+        self.assertEqual(parse_official_page(page, phone), {})
+
+    def test_exact_code_is_rejected_if_row_fields_conflict_with_variant(self):
+        page = script({**MATCH, "gtin13": PHONE["ean"], "size": "M"})
+        page += table([("RAM (GB)", "8"), ("Storage", "256 GB"), ("Bluetooth", "Sì")])
+        for override in ({"title": "Acme X-21B 128GB"}, {"title": "Acme X-21B 8+128GB"},
+                         {"title": "Acme X-21B 12GB RAM 256GB"}, {"title": "Acme X-21B taglia L"},
+                         {"csv_fields": {"Taglia": "L"}}, {"csv_fields": {"Colore": "Verde"}},
+                         {"description": "Memoria interna: 128 GB"}, {"description": "Colore: Rosso"},
+                         {"aspects": {"Memoria RAM": ["16 GB"]}}, {"csv_fields": {"Storage (GB)": "128"}}):
+            with self.subTest(override=override):
+                self.assertEqual(parse_official_page(page, {**PHONE, **override}), {})
+        for title in ("Acme X-21B 8GB RAM 256GB", "Acme X-21B 8+256GB", "Acme X-21B 8GB+256GB", "Acme X-21B 256GB"):
+            result = parse_official_page(page, {**PHONE, "title": title, "csv_fields": {"Taglia": "M", "Colore": "Nero"}})
+            self.assertEqual(result["Bluetooth"], ["Sì"])
+
+    def test_page_variant_in_heading_and_product_name_checked_too(self):
+        phone = {**PHONE, "title": "Acme X-21B 8+256GB Black"}
+        self.assertEqual(parse_official_page(script({**MATCH, "name": "Acme X-21B 128GB"}), phone), {})
+        self.assertEqual(parse_official_page(script(MATCH) + "<h1>Acme X-21B White</h1>", phone), {})
 
     def test_no_script_execution_links_or_sales_claims(self):
         page = ('<script>window.product = ' + json.dumps(MATCH) + ';</script><script type="application/ld+json">bad</script>'

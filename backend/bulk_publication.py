@@ -41,13 +41,13 @@ def _key(value):
     return " ".join(value.casefold().split())
 
 
-def _snapshot(product, source, settings, draft, previous):
+def _snapshot(product, source, settings, draft, previous, digest=None):
     # A stock refresh with identical values does not invalidate a review.
     sale = {k: v for k, v in product.items() if k != "updated_at"}
     # Search volumes and lookup messages are informational. The full set of
     # actual values, description and all sale inputs still have to match.
     content = {k: v for k, v in draft.items() if k not in {"specifics", "manufacturer"}}
-    data = json.dumps([sale, source, settings, content, previous], sort_keys=True, separators=(",", ":"))
+    data = json.dumps([sale, source, settings, content, previous, digest], sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(data.encode()).hexdigest()
 
 
@@ -64,10 +64,11 @@ def _positive(value):
     return isinstance(value, (int, float)) and math.isfinite(value) and value > 0
 
 
-def build_bulk_publication_router(db, publish_context, publish_one, mark_error, log_event, apply_pricing, mock_images):
+def build_bulk_publication_router(db, publish_context, publish_one, mark_error, log_event, apply_pricing, mock_images,
+                                  read_current_rows):
     router = APIRouter(prefix="/products")
 
-    async def review(ids, single=False):
+    async def review(ids, single=False, sale_rows=None):
         if single and len(ids) != 1:
             raise HTTPException(422, "Seleziona un solo articolo per l'anteprima singola.")
         mode, settings = await publish_context()
@@ -81,7 +82,11 @@ def build_bulk_publication_router(db, publish_context, publish_one, mark_error, 
             db.listings.find({}, HISTORY).to_list(None),
             db.csv_sources.find({}, RULE_FIELDS).to_list(None),
         )
-        by_id = {p["id"]: p for p in products}
+        stored = {p["id"]: p for p in products}
+        by_id, file_errors = await read_current_rows(products)
+        if sale_rows is not None:
+            sale_rows.update(by_id)
+        products = [by_id.get(p["id"], p) for p in products]
         sources = {s["id"]: s for s in rules}
         # A previous local validation failure occurred before the first offer request.
         # Only the single-item flow may retry it or explicitly relist an ended offer.
@@ -143,16 +148,17 @@ def build_bulk_publication_router(db, publish_context, publish_one, mark_error, 
             if _key(product["title"][:80]) in collisions and variants[_key(draft["title"])] != 1:
                 item["reason"] = "Titolo preparato duplicato. Verifica la variante."
             if not item["reason"]:
-                item["snapshot"] = _snapshot(product, sources[product["source_id"]], settings, draft, previous)
+                item["snapshot"] = _snapshot(stored[item["id"]], sources[product["source_id"]], settings, draft, previous, product.get("csv_digest"))
 
         items = []
         seen = set()
         for pid in ids:
             p = by_id.get(pid, {})
-            reason = "Prodotto ripetuto nella richiesta" if pid in seen else exclusion(p, sources.get(p.get("source_id")))
+            reason = "Prodotto ripetuto nella richiesta" if pid in seen else (
+                file_errors.get(pid) or exclusion(p, sources.get(p.get("source_id"))))
             seen.add(pid)
             items.append({
-                "id": pid, "sku": p.get("sku", ""), "title": p.get("title", ""),
+                "id": pid, "sku": stored.get(pid, {}).get("sku", ""), "title": p.get("title", ""),
                 "price": p["price"] if _positive(p.get("price")) else 0,
                 "quantity": p["quantity"] if _positive(p.get("quantity")) else 0,
                 "snapshot": "", "reason": reason,
@@ -175,7 +181,7 @@ def build_bulk_publication_router(db, publish_context, publish_one, mark_error, 
     async def preview(body: PreviewRequest):
         return await review(body.product_ids, body.single)
 
-    async def submit(item, row):
+    async def submit(item, row, current):
         changed = "Dati modificati dopo l'anteprima. Aggiorna l'anteprima."
         if row["reason"] or item.snapshot != row["snapshot"]:
             return {"status": "skipped", "reason": row["reason"] or changed}
@@ -196,11 +202,11 @@ def build_bulk_publication_router(db, publish_context, publish_one, mark_error, 
                 return {"status": "skipped", "reason": str(exc.detail)}
             source = await db.csv_sources.find_one({"id": product["source_id"]}, RULE_FIELDS)
             previous = await db.listings.find_one({"product_id": item.id}, HISTORY)
-            if mode != "live" or not source or item.snapshot != _snapshot(product, source, settings, row["draft"], previous):
+            if mode != "live" or not source or item.snapshot != _snapshot(product, source, settings, row["draft"], previous, current.get("csv_digest")):
                 return {"status": "skipped", "reason": changed}
             release = False
             try:
-                listing = await publish_one(listing_product(product, row["draft"]), mode, settings)
+                listing = await publish_one(listing_product(current, row["draft"]), mode, settings)
                 result = {"status": "published", "item_id": listing.ebay_item_id}
             except Exception as exc:
                 reason = "Pubblicazione non confermata. Verifica l'inserzione su eBay."
@@ -218,10 +224,11 @@ def build_bulk_publication_router(db, publish_context, publish_one, mark_error, 
 
     @router.post("/bulk-publish-new")
     async def publish(body: PublishRequest):
-        rows = (await review([item.id for item in body.items], body.single))["items"]
+        sale_rows = {}
+        rows = (await review([item.id for item in body.items], body.single, sale_rows))["items"]
         results, published, errors = [], [], []
         for item, row in zip(body.items, rows):
-            result = await submit(item, row)
+            result = await submit(item, row, sale_rows.get(item.id))
             results.append({"id": item.id, **result})
             if result["status"] == "published":
                 published.append(result["item_id"])

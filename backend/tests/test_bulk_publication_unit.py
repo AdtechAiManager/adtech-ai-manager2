@@ -64,10 +64,12 @@ class BulkTests(unittest.IsolatedAsyncioTestCase):
                 raise HTTPException(401)
 
         app = FastAPI()
+        self.read_rows = AsyncMock(side_effect=lambda products: ({p["id"]: p.copy() for p in products}, {}))
         router = APIRouter(prefix="/api", dependencies=[Depends(auth)])
         router.include_router(build_bulk_publication_router(
             self.db, self.context, self.publish, self.mark_error, self.log,
             lambda cost, markup, rounding: int(cost * (1 + markup / 100)) + .90, ["https://example.test/mock"],
+            self.read_rows,
         ))
         app.include_router(router)
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test/api/products/")
@@ -254,6 +256,25 @@ class BulkTests(unittest.IsolatedAsyncioTestCase):
         self.official.return_value["facts"]["Materiale"] = ["Legno"]
         self.assertEqual((await self.submit(rows))[0]["status"], "skipped")
         self.publish.assert_not_awaited()
+
+    async def test_fresh_csv_lookups_are_isolated_and_never_appear_in_browser_payload(self):
+        row = dict(self.products[0], csv_digest="private-digest", csv_fields={"Interno": "PRIVATE"},
+                   title="Nuovo modello", quantity=8, price=36.9, cost_price=20)
+        self.read_rows.side_effect = lambda _: ({"1": row.copy()}, {"2": "SKU assente"})
+        first, second = await self.review("1", "2")
+        self.assertEqual((first["title"], first["quantity"], first["price"]), ("Nuovo modello", 8, 36.9))
+        for value in ("private-digest", "PRIVATE", "csv_row", "csv_fields"):
+            self.assertNotIn(value, str(first))
+        self.assertFalse(second["snapshot"])
+        self.assertNotIn("draft", second)
+        row["csv_digest"] = "file-changed"
+        self.assertEqual((await self.submit([first]))[0]["status"], "skipped")
+        self.publish.assert_not_awaited()
+        reviewed = await self.review("1")
+        self.assertEqual((await self.submit(reviewed))[0]["status"], "published")
+        self.assertEqual(self.read_rows.await_count, 4)
+        self.assertEqual(self.publish.await_args.args[0]["quantity"], 8)
+        self.assertEqual(self.publish.await_args.args[0]["price"], 36.9)
 
     async def test_out_of_stock_single_can_read_specs_without_a_publication_snapshot(self):
         self.attrs.return_value = [{"name": "Peso", "required": False}]
