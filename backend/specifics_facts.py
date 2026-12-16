@@ -157,10 +157,14 @@ def facts_from_catalog(product: dict) -> dict[str, list[str]]:
         return facts
     for line in re.split(r"[\n;|•]|(?<=[.!?])\s+", title + "\n" + description):
         line = line.strip()
+        # "Senza piastra" negates a feature. A trailing benefit clause
+        # ("senza rovinare le fibre") does not negate an earlier specification.
         if not line or line.count("\t") > 1 or _UNCERTAIN.search(line) or re.search(
-            r"\b(?:compatibil\w*|per|for|without|non|not|oppure|or|o)\b|senza (?!limiti\b)|/", line, re.I
+            r"\b(?:compatibil\w*|per|for|without|non|not|oppure|or|o)\b|"
+            r"\bsenza\s+(?!(?:limiti|rovinare|danneggiare|graffiare)\b)|/", line, re.I
         ):
             continue
+        line = re.split(r"\bsenza\s+(?:rovinare|danneggiare|graffiare)\b", line, maxsplit=1, flags=re.I)[0]
         for name, pattern in _PROSE:
             for value in re.findall(pattern, line, re.I):
                 add(name, value)

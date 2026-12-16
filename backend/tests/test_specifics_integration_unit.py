@@ -38,7 +38,9 @@ class SpecificsTests(unittest.IsolatedAsyncioTestCase):
             attr("Capacità"), attr("Caratteristiche", ["Autopulizia", "Stiratura verticale", "Spray"],
                                    mode="SELECTION_ONLY", cardinality="MULTI"), attr("Tasso di vapore")]
         product = {"title": "FERRO DA STIRO A VAPORE BIANCO/VIOLA", "ebay_category_id": "43513",
-                   "description": "La piastra in acciaio inox ad alta scorrevolezza distribuisce il calore."}
+                   "description": "La piastra in acciaio inox ad alta scorrevolezza assicura una distribuzione "
+                                  "uniforme del calore e una resistenza eccellente nel tempo, permettendo di "
+                                  "scivolare delicatamente sui capi senza rovinare le fibre."}
         self.official.return_value = {"status": "found", "url": "https://example.test/iron", "facts": {
             "Colore": ["Bianco"], "Materiale piastra": ["Ceramica"], "Capacità serbatoio": ["280 ml"],
             "Self-cleaning": ["Sì"], "Stiratura verticale": ["Sì"], "Pulsante spray": ["No"],

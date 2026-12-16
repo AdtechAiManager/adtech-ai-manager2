@@ -5,6 +5,16 @@ from specifics_facts import facts_from_catalog, match_facts
 
 
 class SpecificsFactsTests(unittest.TestCase):
+    def test_explicit_soleplate_material_never_inferred_from_an_accessory_or_alternatives(self):
+        for line in ("Senza piastra in acciaio inox", "La piastra in ceramica o titanio offre più scorrevolezza.",
+                     "La piastra in acciaio inox assicura ottimi risultati solo per i modelli con piastra inox.",
+                     "La piastra in acciaio inox opzionale offre scorrevolezza."):
+            facts = facts_from_catalog({"title": "Ferro da stiro", "description": line})
+            self.assertNotIn("Materiale della piastra", facts)
+        facts = facts_from_catalog({"title": "Ricambio per ferro da stiro",
+                                    "description": "La piastra in ceramica offre un ottimo risultato."})
+        self.assertNotIn("Materiale della piastra", facts)
+
     def test_explicit_samsung_description_and_no_inference_from_duos_or_memory_pair(self):
         source = {
             "title": "SMARTPHONE SAMSUNG A176 GALAXY A17 5G 8+256GB DUOS GRAY ITALIA",
