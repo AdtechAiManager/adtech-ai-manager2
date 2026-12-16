@@ -83,6 +83,7 @@ def clean_mpn(value, sku="") -> str:
     if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+./_ -]{1,64}", code)
             or code.casefold() == str(sku).strip().casefold() or _EMPTY.fullmatch(code)
             or _PRIVATE.search(code) or "//" in code or re.fullmatch(r"\d{1,2}\.\d{1,2}", code)
+            or re.fullmatch(r"\d+(?:[.,]\d+)?\s*(?:W|kW|watt|mAh|GB|TB|MHz|GHz|Hz|MP)", code, re.I)
             or (not re.search(r"\d", code) and " " in code)):
         return ""
     return code

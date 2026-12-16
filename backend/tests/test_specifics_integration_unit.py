@@ -72,12 +72,12 @@ class SpecificsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(draft["aspects"], {
             "Marca": ["SAMSUNG"], "Colore": ["Grigio"], "Processore": ["Octa Core"],
             "Sistema operativo": ["Android"], "Peso": ["195 g"], "Materiale": ["Originale"],
-            "Connettività": ["5G", "Wi-Fi", "Bluetooth"]})
+            "Connettività": ["5G"]})
         sources = {i["name"]: i["source"] for i in draft["specifics"]}
         self.assertEqual(sources["Peso"], "csv")
         self.assertEqual(sources["Materiale"], "manual")
         self.assertEqual(sources["Processore"], "manufacturer")
-        self.assertEqual(sources["Connettività"], "mixed")
+        self.assertEqual(sources["Connettività"], "csv")
         self.assertIsNone(sources["Età consigliata"])
         self.assertEqual(len(sources), len(self.items.return_value))
         self.assertFalse(draft["issues"])

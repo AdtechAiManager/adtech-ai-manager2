@@ -28,7 +28,7 @@ import ebay  # noqa: E402  (reads env after load_dotenv)
 import notifier  # noqa: E402
 from auth import build_auth  # noqa: E402
 from bulk_publication import build_bulk_publication_router  # noqa: E402
-from catalog_fields import additional_fields  # noqa: E402
+from fresh_rows import fresh_products  # noqa: E402
 from listing_draft import listing_product, prepare_listing  # noqa: E402
 from location_management import build_location_management_router  # noqa: E402
 
@@ -321,7 +321,6 @@ def apply_mapping(row: dict, src: "CsvSource", idx: int) -> dict:
 
     return {
         "sku": g(mapping.sku) or f"SKU-{idx+1:05d}",
-        **additional_fields(row, mapping.model_dump()),
         "title": g(mapping.title) or f"Prodotto {idx+1}",
         "cost_price": to_float(g(mapping.price)),
         "price": apply_pricing(to_float(g(mapping.price)), src.markup_pct, src.rounding),
@@ -508,8 +507,7 @@ async def _import_source(source_id: str) -> dict:
             updated += 1
         else:
             prod = Product(source_id=src.id, **mapped)
-            await db.products.insert_one({**prod.model_dump(), "csv_fields": mapped["csv_fields"],
-                                          "manufacturer_url": mapped["manufacturer_url"]})
+            await db.products.insert_one(prod.model_dump())
             imported += 1
 
     await db.csv_sources.update_one(
@@ -733,9 +731,17 @@ async def set_product_aspects(product_id: str, body: ProductAspectsIn):
     return {"ok": True, "extra_aspects": extra}
 
 
+async def _read_current_rows(products):
+    return await fresh_products(products, db, source_text, CsvSource, detect_delimiter, apply_mapping)
+
+
 async def _publish_one(product: dict, mode: str, settings: dict) -> Listing:
     existing = await db.listings.find_one({"product_id": product["id"]}, {"_id": 0})
     if mode == "live" and not product.get("_prepared") and not product.get("published"):
+        rows, errors = await _read_current_rows([product])
+        if errors:
+            raise ebay.EbayError(errors[product["id"]])
+        product = rows[product["id"]]
         product = listing_product(product, await prepare_listing(product, settings))
     base = {
         "title": product["title"],
@@ -1169,7 +1175,7 @@ async def cron_sync_stock(
 
 # -- Mount & middleware --
 api_router.include_router(build_bulk_publication_router(
-    db, _publish_context, _publish_one, _mark_listing_error, log_event, apply_pricing, MOCK_IMAGES,
+    db, _publish_context, _publish_one, _mark_listing_error, log_event, apply_pricing, MOCK_IMAGES, _read_current_rows,
 ))
 app.include_router(auth_router)
 app.include_router(build_location_management_router(db, require_user))

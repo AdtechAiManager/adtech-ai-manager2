@@ -10,6 +10,7 @@ import json
 import re
 
 from listing_copy import clean_mpn, colors
+from specifics_facts import _field, facts_from_catalog
 
 
 def _text(value):
@@ -108,7 +109,7 @@ class _Page(HTMLParser):
 
     def __init__(self):
         super().__init__()
-        self.entities, self.pairs = [], []
+        self.entities, self.pairs, self.headings = [], [], []
         self.hidden = []
         self.json = None
         self.row, self.cell, self.term = [], None, ""
@@ -143,7 +144,7 @@ class _Page(HTMLParser):
                 self.pairs.append((prop, attrs["content"]))
         if tag == "tr":
             self.row = []
-        if tag in {"td", "th", "dt", "dd", "h2", "h3", "h4"} or (
+        if tag in {"td", "th", "dt", "dd", "h1", "h2", "h3", "h4"} or (
                 prop and tag not in self.void and (_identity(prop) or (not self.cell and _TECH.search(prop)))):
             self.cell = (tag, prop, [])
 
@@ -168,7 +169,9 @@ class _Page(HTMLParser):
             _, prop, bits = self.cell
             self.cell = None
             value = _text("".join(bits))
-            if tag in {"h2", "h3", "h4"}:
+            if tag == "h1":
+                self.headings.append(value)
+            elif tag in {"h2", "h3", "h4"}:
                 self.related_section = bool(_RELATED.search(value))
             elif tag in {"th", "td"}:
                 self.row.append(value)
@@ -184,43 +187,9 @@ class _Page(HTMLParser):
             self.term = ""
 
 
-def _same_model(product, name, brand):
-    """Fallback only on an official single-model page without a barcode or MPN."""
-    if not brand or not name:
-        return False
-
-    def words(value):
-        return re.findall(r"[\w+/-]+", value.casefold().replace("è", "e"))
-
-    title, model, maker = words(product.get("title", "")), words(name), words(brand)
-    # Product type and the manufacturer's position may differ between source and official page.
-    def strip_brand(tokens):
-        for i in range(len(tokens)):
-            if tokens[i:i+len(maker)] == maker:
-                return tokens[:i] + tokens[i+len(maker):]
-        return tokens
-    if not maker or title == strip_brand(title):
-        return False
-
-    def designation(tokens):
-        text = " ".join(strip_brand(tokens))
-        text = re.sub(r"^(?:macchina (?:da |per )?caffe|cellulare|telefono cellulare|smartphone|telefono|"
-                      r"tablet|notebook|monitor|stampante|router|mouse|ferro da stiro) ", "", text)
-        return text.split()
-
-    title, model = designation(title), designation(model)
-    if title and title[-1] in {"italia", "italy", "europa", "eu"}:
-        title.pop()
-    if title and colors(title[-1]):
-        title.pop()
-    names = [w for w in model if w not in {"a", "modo", "mio", "wireless", "usb", "ottico", "dual", "sim"}]
-    return (len(names) >= 2 and len("".join(names)) >= 5 and model == title
-            and not colors(" ".join(model)) and not {"per", "for", "compatibile"}.intersection(model))
-
-
 # Permit technical labels, never descriptions, price/availability or arbitrary marketing text.
 _TECH = re.compile(
-    r"\b(?:model\w*|colou?rs?|colore|material\w*|size|pattern|format\w*|tipo|type|peso|weight|"
+    r"\b(?:model\w*|colou?rs?|colore|material\w*|size|taglia|pattern|format\w*|tipo|type|peso|weight|"
     r"altezza|larghezza|lunghezza|profondità|length|width|depth|height|dimension\w*|potenza|power|watt\w*|"
     r"alimentazione|tensione|voltaggio|voltage|frequenz\w*|frequency|energy|energetic\w*|"
     r"autonomia|batter\w*|capacity|capacità|serbatoio|vapore|stiratura|piastra|spray|self.cleaning|"
@@ -243,6 +212,67 @@ _REJECT = re.compile(
 _VARIANT = re.compile(r"\b(?:colou?r\w*|colore|size|taglia|pattern|memori\w*|memory|storage|ram|rom|ssd|hdd|"
                       r"process\w*|chipset|cpu|gpu|core|grafica|graphics|quantit\w*|number|numero|pezzi|"
                       r"formato|material\w*|compatib\w*|version\w*|edizione|capacity|capacità)\b", re.I)
+
+
+_MEMORY = r"\d+(?:[.,]\d+)?\s*(?:GB|MB|TB)\b"
+_MEM_LABEL = r"(?:RAM|ROM|SSD|HDD|memoria interna|internal storage|storage)\b"
+
+
+def _variant_conflict(product, headings, facts, exact_gtin):
+    """Compare only this row and this page. Inferred labels are never returned as facts."""
+    seen = defaultdict(set)
+
+    def capacity(key, value):
+        seen[key].add(re.sub(r"\s+", "", value.lower().replace(",", ".")))
+
+    title = product.get("title") or ""
+    for text in [title, *headings]:
+        seen["color"].update(colors(text))
+        seen["size"].update(re.findall(r"\b(?:taglia|size)\s*:?\s*([\w.-]+)", text.lower()))
+        seen["size"].update(re.findall(r"\b(?:x{1,3}[ls])\b", text.lower()))
+        # Check both parts of "8+256GB" without adding either one to the output.
+        remaining = text
+        for pair in re.finditer(rf"\b(\d+)\s*(?:GB)?\s*[+/]\s*({_MEMORY})", text, re.I):
+            capacity("ram", pair[1] + "GB")
+            capacity("storage", pair[2])
+            remaining = remaining.replace(pair[0], "", 1)
+        # Consume labels only once: '8GB RAM 256GB' must not assign 256GB to RAM.
+        for match in re.finditer(rf"\b({_MEMORY}|{_MEM_LABEL})\s*:?\s*({_MEMORY}|{_MEM_LABEL})", remaining, re.I):
+            left, right = match.groups()
+            if left[0].isdigit() != right[0].isdigit():
+                number, label = (left, right) if left[0].isdigit() else (right, left)
+                capacity("ram" if label.lower() == "ram" else "storage", number)
+                remaining = remaining.replace(match[0], "", 1)
+        if not re.search(r"\b(?:RAM|DDR\d?|DIMM|SODIMM)\b", remaining, re.I):
+            for number in re.findall(_MEMORY, remaining, re.I):
+                capacity("storage", number)
+
+    direct = {k: product[k] for k in ("color", "colour", "size", "ram", "storage") if product.get(k)}
+    for source in (facts, facts_from_catalog(product), direct, product.get("aspects") or {}, product.get("extra_aspects") or {}):
+        for label, values in source.items():
+            field, unit = _field(label)
+            for raw in _many(values):
+                value = _text(raw).casefold()
+                if not value:
+                    continue
+                if field == "colore":
+                    if re.search(r"\b(?:or|oppure|varianti?|assortiti)\b", value):
+                        return True
+                    seen["color"].update(colors(value) or {value})
+                elif field in {"size", "taglia"}:
+                    seen["size"].add(value)
+                elif field in {"ram", "capacita di memorizzazione", "rom", "capacita ssd", "capacita hard disk"}:
+                    if unit and value.isdigit():
+                        value += unit
+                    for number in re.findall(_MEMORY, value, re.I):
+                        capacity("ram" if field == "ram" else "storage", number)
+    # A single GTIN can identify a two-tone article. A page may mention just
+    # the main colour, but it may never introduce a third or different colour.
+    shades = seen.pop("color", set())
+    if len(shades) > 1 and not (exact_gtin and shades <= colors(title)
+                                and not re.search(r"\b(?:or|oppure|varianti?|assortiti)\b", title, re.I)):
+        return True
+    return any(len(values) > 1 for values in seen.values())
 
 
 def parse_official_page(html: str, product: dict) -> dict[str, list[str]]:
@@ -284,25 +314,12 @@ def parse_official_page(html: str, product: dict) -> dict[str, list[str]]:
     local = {"gtin": gtin, "mpn": mpn, "brand": _norm(brand)}
     if any(local[key] and local[key] not in values for key, values in ids.items()):
         return {}
-    exact = gtin in ids["gtin"] or (mpn in ids["mpn"] and _norm(brand) in ids["brand"])
-    if not exact:
-        if ids["gtin"] or ids["mpn"] or not _same_model(product, _text(entity.get("name")), brand):
-            return {}
-        facts = {k: v for k, v in facts.items() if not _VARIANT.search(k) or re.search(r"\bserbatoio\b", k, re.I)}
-    shades = set()
-    sizes = defaultdict(set)
-    for label, values in facts.items():
-        if _VARIANT.search(label) and len({_norm(v) for v in values}) > 1:
-            return {}
-        if _norm(label) in {"color", "colour", "colore"}:
-            shades.update(colors(" ".join(values)))
-        if re.search(r"\b(?:ram|storage|memoria interna|archiviazione|memorizzazione)\b", label, re.I):
-            kind = "ram" if re.search(r"\bram\b", label, re.I) else "storage"
-            for value in values:
-                sizes[kind].update(_norm(v) for v in re.findall(r"\d+(?:[.,]\d+)?\s*(?:GB|MB|TB)\b", value, re.I))
-            if len(sizes[kind]) > 1:
-                return {}
-    supplied = colors(product.get("title") or "")
-    if len(shades) > 1 or (shades and supplied and shades.isdisjoint(supplied)):
+    # A product family name, matching photo or colour alone cannot authenticate a variant.
+    exact_gtin = gtin in ids["gtin"]
+    if not (exact_gtin or (mpn in ids["mpn"] and _norm(brand) in ids["brand"])):
+        return {}
+    if any(_VARIANT.search(k) and len({_norm(v) for v in values}) > 1 for k, values in facts.items()):
+        return {}
+    if _variant_conflict(product, [*page.headings, _text(entity.get("name"))], facts, exact_gtin):
         return {}
     return dict(facts)

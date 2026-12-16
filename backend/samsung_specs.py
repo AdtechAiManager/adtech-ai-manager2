@@ -123,6 +123,17 @@ def _common(spec):
             out[name] = [value.replace(".", ",") + " mm"]
     if re.match(r"microSD\b", spec.get("Supporto Archiviazione esterna", ""), re.I):
         out["Tipo di scheda di memoria"] = ["microSD"]
+    rear = spec.get("Fotocamera posteriore - Risoluzione (Multipla)", "")
+    if re.fullmatch(r"\d+(?:\.\d+)? MP(?: \+ \d+(?:\.\d+)? MP)*", rear):
+        primary = max(float(v.split()[0]) for v in rear.split(" + "))
+        out["Risoluzione fotocamera"] = [f"{primary:g} MP"]
+    features = []
+    if spec.get("Fotocamera posteriore - Flash") == "Sì":
+        features.append("Flash")
+    if "Sensore impronte digitali" in spec.get("Sensori", ""):
+        features.append("Sensore di impronte digitali")
+    if features:
+        out["Caratteristiche"] = features
     connectivity = []
     if spec.get("Wi-Fi", "").startswith(("802.11", "Sì")):
         connectivity.append("Wi-Fi")
@@ -142,8 +153,12 @@ async def lookup_samsung(product: dict, get_text) -> tuple[str, dict[str, list[s
     code = clean_mpn(product.get("mpn"), product.get("sku", "")).upper()
     title = " ".join((product.get("title") or "").casefold().split())
     phone = _PHONE.fullmatch(title)
-    family_only = re.fullmatch(r"(?:SM-)?[A-Z]\d{3}", code)
-    if family_only and phone and code.removeprefix("SM-") == phone["code"].upper() and colors(phone["color"]):
+    # Some feeds use the marketing model (A17) in the MPN column. It
+    # must agree with the title. Require the device code (A176) as well.
+    family_only = phone and code.removeprefix("SM-") in {
+        phone["code"].upper(), phone["name"].split()[1].upper(), ""
+    }
+    if family_only and colors(phone["color"]):
         url, code = _variant(await get_text(_SITE + "/it/im-sitemap.xml"), phone)
     elif (not family_only and re.fullmatch(r"[A-Z0-9][A-Z0-9/-]{6,34}", code)
           and re.search(r"\d", code) and re.search(r"[A-Z]", code)):
@@ -171,6 +186,11 @@ async def lookup_samsung(product: dict, get_text) -> tuple[str, dict[str, list[s
         # matched the separately labelled fields on the exact product page.
         if phone["ram"]:
             facts["RAM"] = [spec["Memoria (GB)"] + " GB"]
+        if title.endswith((" italia", " it")):
+            for key, name in (("Numero di SIM", "Slot scheda SIM"),
+                              ("Classe di Efficienza Energetica", "Classe di efficienza energetica")):
+                if key in spec:
+                    facts[name] = [spec[key]]
     else:
         if colors(title) and colors(spec.get("Colore", "")) and colors(title).isdisjoint(colors(spec["Colore"])):
             return "", {}

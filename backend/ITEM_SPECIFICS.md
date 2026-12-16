@@ -12,11 +12,13 @@ Per abilitare i dati sulle ricerche, eBay indica di aprire un [ticket App Check]
 
 ## Origine dei dati
 
-Il gestionale preserva i valori inseriti nel Catalogo, usa le colonne mappate, legge le altre colonne tecniche dal successivo import CSV e cerca indicazioni esplicite nel titolo e nella descrizione. Per le informazioni mancanti cerca una scheda sul dominio registrato del produttore. Alcuni siti pubblicano solo parte delle specifiche o usano schede dinamiche che non consentono il riconoscimento del singolo prodotto.
+Per ogni gruppo in anteprima e alla conferma il gestionale rilegge il CSV dal suo URL o dal file caricato. Individua una sola riga per fonte e codice SKU esatto. Conserva gli zeri iniziali, le colonne vuote e i ritorni a capo tra virgolette. Se la riga manca, è duplicata o risulta incoerente, la vendita viene bloccata. Una verifica interna sull’intero contenuto della riga rileva anche i cambiamenti tra anteprima e conferma. La riga completa resta sul server.
+
+Il gestionale usa le colonne mappate e quelle tecniche della stessa riga e cerca indicazioni esplicite nel titolo e nella descrizione. Per i soli campi ancora vuoti cerca una scheda sul dominio registrato del produttore. Alcuni siti pubblicano solo parte delle specifiche o usano schede dinamiche che non consentono il riconoscimento del singolo prodotto.
 
 La colonna facoltativa `LinkProduttore` può contenere l’URL HTTPS canonico della scheda, senza parametri. Il dominio deve risultare tra quelli autorizzati per la marca. Il link agevola la ricerca, ma da solo non conferma l’identità. In assenza del link, il sistema consulta gli indici pubblici del produttore e, dove disponibile, la sua ricerca per codice.
 
-Si accettano la corrispondenza del GTIN oppure della marca e del codice produttore, senza identificativi discordanti. In assenza di codici sulla scheda è ammesso il nome commerciale completo e univoco limitatamente alle caratteristiche comuni. Samsung prevede controlli aggiuntivi su modello, rete, memoria e colore. Non si usano fonti di rivenditori né dati dedotti dai modelli simili.
+Si accettano la corrispondenza del GTIN oppure della marca e del codice produttore, senza identificativi discordanti. Per gli smartphone Samsung con codice parziale, devono coincidere il codice del dispositivo, il modello completo, la rete, il colore e la memoria dichiarata, su una sola scheda. Il nome commerciale da solo non basta. Non si usano fonti di rivenditori né dati dedotti dai modelli simili.
 
 ## Aggiungere una marca
 

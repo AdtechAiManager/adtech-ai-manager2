@@ -127,6 +127,10 @@ def _phone_model(title, brand):
         return ""
     words = []
     remaining = re.sub(prefix, "", title, flags=re.I)
+    if brand.casefold() == "samsung":
+        galaxy = re.match(r"^(?:(?:SM-)?[A-Z]\d{3} )?GALAXY ([A-Z]\d{1,3}(?: ULTRA| PLUS| FE)? [45]G)\b", remaining, re.I)
+        if galaxy:
+            return "Samsung Galaxy " + re.sub(r"\b(?:ULTRA|PLUS)\b", lambda m: m[0].title(), galaxy[1].upper())
     remaining = re.split(r"\b\d+\s*(?:\+|GB\b|TB\b)", remaining, flags=re.I)[0]
     for word in remaining.split():
         if colors(word) or word.casefold() in {"pantone", "italia", "europa", "ram", "dual"}:
@@ -153,6 +157,8 @@ def _candidate(name, values, product, color):
         unit = {"potenza": "W", "tensione": "V", "capacità della batteria": "mAh"}[key]
         return _one(re.findall(rf"(?<![\w.,])\d+(?:[.,]\d+)?\s*{unit}\b", title, re.I))
     if key in {"modello", "tipo", "formato", "interfaccia", "connettività"}:
+        if key == "tipo" and re.match(r"^ferro da stiro\b", title, re.I) and re.search(r"\ba vapore\b", title, re.I):
+            return "Ferro da stiro a vapore"
         # A value for the model or type must not come from another device in a compatibility list.
         if re.search(r"\b(?:per|for|compatibile|cover|custodia|ricambio)\b", title, re.I):
             return ""
@@ -171,7 +177,7 @@ def _candidate(name, values, product, color):
                 continue
             if key == "modello":
                 # Do not silently downgrade an iPhone Pro Max to a base iPhone.
-                if token == _norm(product.get("brand", "")) or token in {"4g", "5g"}:
+                if token == _norm(product.get("brand", "")) or token in {"4g", "5g", "galaxy", "iphone", "redmi"}:
                     continue
                 if re.match(r"\+|\s+(?:pro|max|ultra|plus|mini|lite|neo|se|fe|[45]g)\b", phrase[match.end():]):
                     continue
@@ -297,12 +303,11 @@ async def prepare_taxonomy(product: dict, settings: dict) -> dict:
 
     # Use one verified page per item for all remaining fields. Do not query
     # manufacturers for commercial or seller-specific information.
-    external = [a for a in attrs if a["name"] not in locked
-                and (a["name"] not in aspects or a.get("cardinality") == "MULTI")
+    external = [a for a in attrs if a["name"] not in locked and a["name"] not in aspects
                 and not re.search(r"garanzia|reso|venditore|spedizione|prezzo|condizione|^EAN$|^MPN$|^Marca$",
                                   a["name"], re.I)]
     manufacturer = {"status": "not_needed", "url": ""}
-    if external:
+    if external and not color_conflict and not conflicts:
         data = await lookup_official(product)
         manufacturer = {"status": data["status"], "url": data["url"]}
         official = data.get("facts", {})
@@ -312,11 +317,8 @@ async def prepare_taxonomy(product: dict, settings: dict) -> dict:
                 values = _accepted(attr, match_facts(name, official, attr))
                 if not values or _memory_mismatch(product["title"], name, values):
                     continue
-                existing = aspects.get(name, [])
-                additions = [v for v in values if _norm(v) not in {_norm(x) for x in existing}]
-                if additions:
-                    aspects[name] = (existing + additions)[:30]
-                    sources[name] = "mixed" if existing else "manufacturer"
+                aspects[name] = values
+                sources[name] = "manufacturer"
     result["manufacturer"] = manufacturer
     _remove_invalid(attrs, aspects)
     result["specifics"] = []

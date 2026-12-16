@@ -48,6 +48,7 @@ async def prepare_listing(product: dict, settings: dict) -> dict:
         taxonomy["issues"].append("Titolo o descrizione non utilizzabili. Controlla la scheda prodotto.")
     return {
         **taxonomy, "title": copy["title"], "description": copy["description"],
+        "quantity": product.get("quantity"), "price": product.get("price"),
         "ean": ean, "mpn": mpn, "warnings": list(dict.fromkeys(warnings)),
         "image": product.get("image", "").replace("http://", "https://", 1) if product.get("image", "").startswith("http://") else product.get("image", ""),
     }
