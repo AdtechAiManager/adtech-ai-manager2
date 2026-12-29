@@ -6,8 +6,29 @@ import { NewSourceDialog } from "@/components/NewSourceDialog";
 import { PricingDialog } from "@/components/PricingDialog";
 import { Trash2, Plus, Download, Settings2, Database, ExternalLink, Percent, FileUp } from "lucide-react";
 import { toast } from "sonner";
+import { logMessage } from "./Logs";
 
 const ROUNDING_LABEL = { ".90": ",90", ".99": ",99", integer: "intero", none: "nessuno" };
+
+function SourceUrl({ url }) {
+  try {
+    const source = new URL(url);
+    if (source.protocol === "https:" || source.protocol === "http:") {
+      if (source.username || source.password || source.search || source.hash) {
+        return <span className="text-xs text-[#6B7280] break-all">{source.host}</span>;
+      }
+      return (
+        <a href={url} target="_blank" rel="noreferrer" className="text-xs text-[#0053A0] hover:underline flex min-w-0 items-center gap-1 mt-1">
+          <span className="min-w-0 truncate">{source.host}</span>
+          <ExternalLink className="w-3 h-3 shrink-0" />
+        </a>
+      );
+    }
+  } catch {
+    // Non mostrare l'URL grezzo del fornitore, che può contenere credenziali.
+  }
+  return <span className="text-xs text-[#6B7280]">Fonte remota</span>;
+}
 
 export default function Sources() {
   const [sources, setSources] = useState([]);
@@ -32,7 +53,7 @@ export default function Sources() {
       toast.success(`File caricato: ${data.imported} nuovi, ${data.updated} aggiornati`);
       load();
     } catch (e) {
-      toast.error(e?.response?.data?.detail || "Errore caricamento file");
+      toast.error(logMessage(String(e?.response?.data?.detail || "Errore caricamento file")));
     } finally {
       setBusy(null);
     }
@@ -45,7 +66,7 @@ export default function Sources() {
       toast.success(`${data.imported} nuovi, ${data.updated} aggiornati (${data.rows} righe)`);
       load();
     } catch (e) {
-      toast.error(e?.response?.data?.detail || "Errore download CSV");
+      toast.error(logMessage(String(e?.response?.data?.detail || "Errore download CSV")));
     } finally {
       setBusy(null);
     }
@@ -62,7 +83,7 @@ export default function Sources() {
       <div className="flex items-start justify-between gap-6 flex-wrap">
         <div>
           <h2 className="font-heading text-3xl font-semibold tracking-tight">Fonti CSV fornitori</h2>
-          <p className="text-[#6B7280] mt-1">Configura i listini dei fornitori via URL (sincronizzati ogni ora) o caricando il file CSV.</p>
+          <p className="text-[#6B7280] mt-1">Importa i listini da URL o da file CSV. La sincronizzazione Power Tech su eBay riguarda solo le quantità.</p>
         </div>
         <Button data-testid="sources-add-btn" onClick={() => setOpen(true)} className="bg-[#0053A0] hover:bg-[#003F7D] text-white">
           <Plus className="w-4 h-4 mr-2" /> Nuova fonte
@@ -89,10 +110,7 @@ export default function Sources() {
                     <FileUp className="w-3 h-3" /> {s.file_name || "file caricato"}
                   </div>
                 ) : (
-                  <a href={s.url} target="_blank" rel="noreferrer" className="text-xs text-[#0053A0] hover:underline flex min-w-0 items-center gap-1 mt-1">
-                    <span className="min-w-0 truncate">{s.url.length > 50 ? s.url.slice(0, 50) + "…" : s.url}</span>
-                    <ExternalLink className="w-3 h-3 shrink-0" />
-                  </a>
+                  <SourceUrl url={s.url} />
                 )}
               </div>
               <button data-testid={`src-delete-${s.id}`} aria-label={`Elimina ${s.name}`} onClick={() => remove(s.id)} className="shrink-0 text-[#6B7280] hover:text-[#EF4444] transition-colors p-1">

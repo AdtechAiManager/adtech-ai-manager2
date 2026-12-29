@@ -1,9 +1,22 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "builds": [
-    { "src": "server.py", "use": "@vercel/python" }
+    {
+      "src": "server.py",
+      "use": "@vercel/python"
+    }
   ],
   "routes": [
-    { "src": "/(.*)", "dest": "/server.py" }
-  ]
+    {
+      "src": "/(.*)",
+      "dest": "/server.py"
+    }
+  ],
+  "schedules": {
+    "powertech-stock": {
+      "path": "/api/cron/sync-stock",
+      "schedule": "*/30 * * * *",
+      "requestMethod": "POST"
+    }
+  }
 }

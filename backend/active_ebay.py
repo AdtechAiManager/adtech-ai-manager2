@@ -1,0 +1,328 @@
+"""Read active Italian fixed-price listings and change stock without publishing.
+
+GetSellerList is also able to see Inventory-model listings. Always reconcile
+by the actual listing ID, never by title or by an assumed common SKU.
+"""
+import asyncio
+import re
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlencode, urlsplit
+from xml.etree import ElementTree as ET
+
+import httpx
+
+import ebay
+
+TRADING_URL = "https://api.ebay.com/ws/api.dll"
+NS = "urn:ebay:apis:eBLBaseComponents"
+VARIATION = "Varianti da verificare individualmente"
+AMBIGUOUS = "Identificativi eBay non univoci"
+UNCERTAIN = "Aggiornamento non confermato da eBay"
+ZERO_BLOCKED = "Opzione Esaurito non verificata o disattivata"
+# GetSellerList and ReviseInventoryStatus retire 2027-06-30. These two
+# operations are isolated from the Inventory API implementation below.
+TRADE_VERSION = "1489"
+
+
+def _number(value):
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,10}", value):
+        return int(value)
+    return None
+
+
+def _ean(values):
+    codes = {s for s in values if isinstance(s, str) and re.fullmatch(r"[0-9]{8}|[0-9]{12,14}", s)}
+    return next(iter(codes)) if len(codes) == 1 else ""
+
+
+def _message(reason):
+    # A missing source is not equivalent to a seller with an empty catalogue.
+    return dict(item_id="", offer_id="", sku="", ean="", title="", quantity=0,
+                discovery_error=True, blocked_reason=reason)
+
+
+def _xml(call, **fields):
+    root = ET.Element(call + "Request", xmlns=NS)
+    for name, value in fields.items():
+        ET.SubElement(root, name).text = value
+    return root
+
+
+async def _trade(client, token, body):
+    call = body.tag.removesuffix("Request")
+    reply = await client.post(TRADING_URL, content=ET.tostring(body, encoding="utf-8"),
+        headers={"X-EBAY-API-IAF-TOKEN": token, "X-EBAY-API-SITEID": "101",
+                 "X-EBAY-API-CALL-NAME": call, "X-EBAY-API-COMPATIBILITY-LEVEL": TRADE_VERSION,
+                 "Content-Type": "text/xml; charset=utf-8"})
+    if reply.status_code != 200 or b"<!DOCTYPE" in reply.content:
+        raise ebay.EbayError("Risposta Trading API non valida")
+    root = ET.fromstring(reply.content)
+    for node in root.iter():
+        node.tag = node.tag.removeprefix("{" + NS + "}")
+    if root.tag != call + "Response" or root.findtext("Ack") not in {"Success", "Warning", "PartialFailure"}:
+        raise ebay.EbayError("Richiesta Trading API rifiutata")
+    if call != "ReviseInventoryStatus" and root.findtext("Ack") == "PartialFailure":
+        raise ebay.EbayError("Lettura eBay incompleta")
+    return root
+
+
+def _read_item(item):
+    if (item.findtext("Site") != "Italy" or item.findtext("ListingType") != "FixedPriceItem"
+            or item.findtext("SellingStatus/ListingStatus") != "Active"):
+        return None
+    item_id = item.findtext("ItemID", "")
+    if not item_id.isascii() or not item_id.isdigit():
+        raise ebay.EbayError("Inserzione senza identificativo")
+    total = _number(item.findtext("Quantity"))
+    sold = _number(item.findtext("SellingStatus/QuantitySold"))
+    available = _number(item.findtext("QuantityAvailable"))
+    if available is None and None not in (total, sold) and total >= sold:
+        available = total - sold
+    start = item.findtext("ListingDetails/StartTime")
+    reason = ""
+    if item.find("Variations") is not None:
+        reason = VARIATION
+    elif available is None:
+        reason = "Quantità eBay non verificabile"
+    elif start and datetime.fromisoformat(start.replace("Z", "+00:00")) > datetime.now(timezone.utc):
+        reason = "Inserzione programmata"
+    elif item.findtext("LotSize", "1") != "1":
+        reason = "Lotto da verificare"
+    return dict(item_id=item_id, sku=item.findtext("SKU", ""), title=item.findtext("Title", ""),
+                ean=_ean([item.findtext("ProductListingDetails/EAN")]), quantity=available or 0,
+                offer_id="", tracking=item.findtext("InventoryTrackingMethod", "ItemID"),
+                blocked_reason=reason)
+
+
+async def _classics(client, token):
+    # End times of Good 'Til Cancelled items roll over monthly. Use a single
+    # stable window under eBay's 120-day limit across the entire page walk.
+    now = datetime.now(timezone.utc)
+    rows = {}
+    for page in range(1, 1001):
+        req = _xml("GetSellerList", DetailLevel="ReturnAll", IncludeVariations="true",
+                   EndTimeFrom=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                   EndTimeTo=(now + timedelta(days=119)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        pagination = ET.SubElement(req, "Pagination")
+        ET.SubElement(pagination, "EntriesPerPage").text = "100"
+        ET.SubElement(pagination, "PageNumber").text = str(page)
+        data = await _trade(client, token, req)
+        for item in data.findall("ItemArray/Item"):
+            row = _read_item(item)
+            if row:
+                if row["item_id"] in rows:
+                    row["blocked_reason"] = AMBIGUOUS
+                rows[row["item_id"]] = row
+        pages = _number(data.findtext("PaginationResult/TotalNumberOfPages"))
+        if pages is None and data.find("HasMoreItems") is None:
+            raise ebay.EbayError("Paginazione eBay mancante")
+        if data.findtext("HasMoreItems") != "true" and page >= (pages or 0):
+            return rows
+    raise ebay.EbayError("Troppe pagine eBay")
+
+
+async def _pages(db, client, token, path, key, **params):
+    offset, count, seen = 0, 0, set()
+    while offset not in seen and len(seen) < 1000:
+        seen.add(offset)
+        query = urlencode({**params, "limit": 100, "offset": offset})
+        data = await ebay.api(db, "GET", f"{ebay.INVENTORY_API}/{path}?{query}",
+                              client=client, token=token)
+        items = data.get(key, [])
+        if not isinstance(items, list) or (key not in data and data.get("total") != 0):
+            raise ebay.EbayError("Catalogo eBay incompleto")
+        for item in items:
+            yield item
+        count += len(items)
+        # Rebuild a trusted URL. Never send the bearer token to a next-link.
+        if data.get("next"):
+            offset = _number(parse_qs(urlsplit(data["next"]).query).get("offset", [""])[0])
+            if offset is None:
+                break
+        elif count < (_number(data.get("total")) or 0):
+            offset += 1
+        else:
+            return
+        if not items:
+            break
+    raise ebay.EbayError("Paginazione Inventory API non valida")
+
+
+async def _offers(db, client, token, item):
+    sku = item["sku"]
+    offers = [o async for o in _pages(db, client, token, "offer", "offers", sku=sku)
+              if o.get("status") == "PUBLISHED" and (o.get("listing") or {}).get("listingStatus") == "ACTIVE"]
+    rows = []
+    for offer in offers:
+        listing = offer["listing"]
+        if offer.get("marketplaceId") != ebay.MARKETPLACE or offer.get("format") != "FIXED_PRICE":
+            continue
+        if not listing.get("listingId") or not offer.get("offerId") or offer.get("sku") != sku:
+            raise ebay.EbayError("Identificativi Inventory non verificabili")
+        product = item.get("product") or {}
+        stock = (item.get("availability") or {}).get("shipToLocationAvailability") or {}
+        total = _number(stock.get("quantity"))
+        qty = _number(offer.get("availableQuantity", total))
+        reason = ""
+        if item.get("inventoryItemGroupKeys") or item.get("groupIds") or offer.get("inventoryItemGroupKey"):
+            reason = VARIATION
+        elif len(offers) != 1 or stock.get("availabilityDistributions"):
+            reason = "Stock condiviso con altre offerte o magazzini"
+        elif listing.get("listingOnHold") or _number(offer.get("lotSize", 1)) != 1:
+            reason = "Offerta sospesa o lotto"
+        elif total is None or qty is None:
+            reason = "Quantità Inventory non verificabile"
+        rows.append(dict(item_id=str(listing["listingId"]), offer_id=str(offer["offerId"]),
+                         sku=sku, title=product.get("title") or "", ean=_ean(product.get("ean") or []),
+                         quantity=min(total or 0, qty or 0), blocked_reason=reason))
+    return rows
+
+
+async def _inventory(db, client, token):
+    products = [item async for item in _pages(db, client, token, "inventory_item", "inventoryItems")]
+    rows, unresolved = {}, set()
+    # getOffers is SKU-based. Bound parallel calls and retain successful
+    # offers if any single SKU lookup is unavailable.
+    for start in range(0, len(products), 8):
+        batch = products[start:start + 8]
+        replies = await asyncio.gather(*(_offers(db, client, token, p) for p in batch), return_exceptions=True)
+        for product, result in zip(batch, replies):
+            if isinstance(result, Exception):
+                unresolved.add(product["sku"])
+                continue
+            for row in result:
+                if row["item_id"] in rows:
+                    row["blocked_reason"] = AMBIGUOUS
+                rows[row["item_id"]] = row
+    return rows, unresolved
+
+
+def _unsafe(row):
+    if row.get("blocked_reason"):
+        return row["blocked_reason"]
+    if not row.get("title"):
+        return "Titolo assente"
+    if not re.fullmatch("[0-9]+", row.get("item_id", "")):
+        return "Identificativo eBay non valido"
+    if row.get("tracking", "ItemID") not in {"ItemID", "SKU"}:
+        return "Metodo di gestione eBay sconosciuto"
+    if (row.get("offer_id") or row.get("tracking") == "SKU") and not row.get("sku", "").strip():
+        return "SKU eBay mancante"
+    return ""
+
+
+async def discover(db) -> list[dict]:
+    token = await ebay._access_token(db)
+    async with httpx.AsyncClient(timeout=25) as client:
+        classics, inventory = await asyncio.gather(
+            _classics(client, token), _inventory(db, client, token), return_exceptions=True)
+        issues = []
+        if isinstance(classics, Exception):
+            issues.append(_message("Lettura inserzioni classiche fallita. Verifica la connessione eBay e le autorizzazioni."))
+            classics = {}
+        if isinstance(inventory, Exception):
+            issues.append(_message("Catalogo Inventory non verificabile. Sincronizzazione sospesa."))
+            # A mistaken fallback to Trading for an Inventory listing is unsafe.
+            return issues
+        inventory, unresolved = inventory
+        if unresolved:
+            issues.append(_message("Alcune offerte Inventory non sono verificabili."))
+        for item_id, row in inventory.items():
+            previous = classics.get(item_id)
+            if previous:
+                if previous["sku"] and previous["sku"] != row["sku"]:
+                    row["blocked_reason"] = AMBIGUOUS
+                elif previous["ean"] and row["ean"] and previous["ean"] != row["ean"]:
+                    row["blocked_reason"] = AMBIGUOUS
+                else:
+                    row["blocked_reason"] = previous["blocked_reason"] or row["blocked_reason"]
+                    row["title"] = previous["title"] or row["title"]
+                    row["ean"] = previous["ean"] or row["ean"]
+                    row["quantity"] = previous["quantity"]
+            classics[item_id] = row
+        skus = Counter(r["sku"] for r in classics.values() if r["sku"])
+        for row in classics.values():
+            if row["sku"] in unresolved or skus[row["sku"]] > 1:
+                row["blocked_reason"] = AMBIGUOUS
+            row["blocked_reason"] = _unsafe(row)
+        return list(classics.values()) + issues
+
+
+async def _revise(client, token, rows):
+    req = _xml("ReviseInventoryStatus")
+    for row in rows:
+        status = ET.SubElement(req, "InventoryStatus")
+        if row.get("tracking") == "SKU":
+            ET.SubElement(status, "SKU").text = row["sku"]
+        else:
+            ET.SubElement(status, "ItemID").text = row["item_id"]
+        ET.SubElement(status, "Quantity").text = str(row["target"])
+    reply = await _trade(client, token, req)
+    ok = {node.findtext("ItemID") for node in reply.findall("InventoryStatus")}
+    return {r["item_id"]: UNCERTAIN for r in rows if r["item_id"] not in ok}
+
+
+async def _bulk(db, client, token, rows):
+    payload = {"requests": [
+        {"sku": r["sku"], "shipToLocationAvailability": {"quantity": r["target"]},
+         "offers": [{"offerId": r["offer_id"], "availableQuantity": r["target"]}]}
+        for r in rows
+    ]}
+    data = await ebay.api(db, "POST", ebay.INVENTORY_API + "/bulk_update_price_quantity",
+                          payload, client=client, token=token)
+    errors = {}
+    for row in rows:
+        results = [r for r in data.get("responses", []) if r.get("sku") == row["sku"]]
+        if (not any(str(r.get("offerId")) == row["offer_id"] for r in results)
+                or any(r.get("errors") or r.get("statusCode") != 200 for r in results)):
+            errors[row["item_id"]] = UNCERTAIN
+    return errors
+
+
+async def update_quantities(db, changes: list[dict]) -> dict[str, str]:
+    """Only writes absolute quantities for eligible rows from discover()."""
+    errors, traditional, inventory = {}, [], []
+    ids = Counter(r["item_id"] for r in changes)
+    offers = Counter(r["offer_id"] for r in changes if r.get("offer_id"))
+    skus = Counter(r["sku"] for r in changes if r.get("sku"))
+    for row in changes:
+        key = row["item_id"]
+        issue = _unsafe(row)
+        if ids[key] > 1 or offers[row.get("offer_id")] > 1 or skus[row.get("sku")] > 1:
+            issue = AMBIGUOUS
+        if type(row.get("target")) is not int or row["target"] < 0:
+            issue = "Quantità richiesta non valida"
+        if issue:
+            errors[key] = issue
+        elif row["target"] != row["quantity"]:
+            (inventory if row.get("offer_id") else traditional).append(row)
+    if not traditional and not inventory:
+        return errors
+    token = await ebay._access_token(db)
+    async with httpx.AsyncClient(timeout=25) as client:
+        if any(r["target"] == 0 for r in traditional + inventory):
+            try:
+                req = _xml("GetUserPreferences", ShowOutOfStockControlPreference="true")
+                prefs = await _trade(client, token, req)
+                enabled = prefs.findtext("OutOfStockControlPreference") == "true"
+            except (ebay.EbayError, httpx.HTTPError, ET.ParseError):
+                enabled = False
+            if not enabled:
+                errors.update({r["item_id"]: ZERO_BLOCKED for r in traditional + inventory if r["target"] == 0})
+        for group, size in ((traditional, 4), (inventory, 25)):
+            rows = [r for r in group if r["item_id"] not in errors]
+            for i in range(0, len(rows), size):
+                batch = rows[i:i + size]
+                try:
+                    if group is traditional:
+                        errors.update(await _revise(client, token, batch))
+                    else:
+                        errors.update(await _bulk(db, client, token, batch))
+                except (ebay.EbayError, httpx.HTTPError, ValueError, TypeError, AttributeError, ET.ParseError):
+                    # An interrupted batch may already have changed server state.
+                    # Never retry writes blindly or copy API payloads to logs.
+                    errors.update({r["item_id"]: UNCERTAIN for r in batch})
+    return errors

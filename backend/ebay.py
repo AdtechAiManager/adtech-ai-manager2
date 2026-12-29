@@ -133,8 +133,8 @@ async def _access_token(db, force_refresh: bool = False) -> str:
                 "scope": " ".join(SCOPES),
             })
         except EbayError:
-            await disconnect(db)
-            raise EbayError("Autorizzazione eBay scaduta: ricollega l'account")
+            # Do not destroy a stored seller grant on transient refresh errors.
+            raise EbayError("Rinnovo non riuscito, verifica il collegamento eBay.")
         upd = {
             "access_token": f.encrypt(data["access_token"].encode()).decode(),
             "access_expires_at": int(time.time()) + int(data.get("expires_in", 7200)),
@@ -283,25 +283,6 @@ async def publish(db, product: dict, settings: dict, existing_offer_id: Optional
         offer_id = created["offerId"]
     published = await api(db, "POST", f"{INVENTORY_API}/offer/{offer_id}/publish")
     return {"offer_id": offer_id, "listing_id": published.get("listingId")}
-
-
-async def update_price_quantity(db, items: list[dict]) -> dict:
-    """items: [{sku, offer_id, quantity, price}] — max 25 per call."""
-    results = []
-    for i in range(0, len(items), 25):
-        chunk = items[i:i + 25]
-        payload = {"requests": [{
-            "sku": it["sku"],
-            "shipToLocationAvailability": {"quantity": it["quantity"]},
-            "offers": [{
-                "offerId": it["offer_id"],
-                "availableQuantity": it["quantity"],
-                "price": {"value": f"{it['price']:.2f}", "currency": "EUR"},
-            }],
-        } for it in chunk]}
-        data = await api(db, "POST", f"{INVENTORY_API}/bulk_update_price_quantity", payload)
-        results.extend(data.get("responses", []))
-    return {"responses": results}
 
 
 async def withdraw(db, offer_id: str) -> None:
