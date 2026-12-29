@@ -121,9 +121,40 @@ class TestJob(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r["errors"],1)
         self.write.assert_not_awaited()
 
+    async def test_detail_only_when_missing_for_a_flagged_sku(self):
+        flagged = item("44790", "11")
+        listings = [flagged, item("35322","12",ean="4006381333931"), item("42153","13"),
+                    item("43925","14",offer_id="inventory"), item("12345","15")]
+        rows = {sku: {"stock": 10, "ean": pt.gtin("123456789012"), "name":"Camera", "mpn":""}
+                for sku in ("44790", "35322", "43925", "12345")}
+        with patch.object(pt.active_ebay, "enrich_gtins", AsyncMock()) as details:
+            await pt.check_missing_gtins(self.db, rows, listings)
+            details.assert_awaited_once_with(self.db, [flagged])
+        m, _ = pt.plan(rows, listings, [], [])
+        self.assertEqual([x["supplier_sku"] for x in m], ["12345"])
+        flagged["ean"] = "123456789012"
+        m, _ = pt.plan(rows, listings, [], [])
+        self.assertEqual([x["supplier_sku"] for x in m], ["44790", "12345"])
+
     async def test_no_overlapping_runs(self):
         self.db.app_config.update_one.side_effect=pt.DuplicateKeyError("busy")
         self.assertTrue((await pt.run(self.db, AsyncMock(),scheduled=True))["duplicate"])
         self.assertIn("slot",self.db.app_config.update_one.await_args.args[0])
         self.write.assert_not_awaited()
         self.fetch.assert_not_awaited()
+
+    async def test_health_check_in_production_only_cannot_write_stock(self):
+        cfg = self.db.app_config.update_one
+        cfg.return_value = SimpleNamespace(modified_count=1)
+        with patch.dict(pt.os.environ, {"VERCEL_ENV":"preview", "VERCEL_GIT_COMMIT_SHA":"test"}), \
+                patch.object(pt.ebay, "_access_token", AsyncMock(side_effect=pt.ebay.EbayError())):
+            await pt.preflight_after_failure(self.db)
+            cfg.assert_not_awaited()
+            pt.os.environ["VERCEL_ENV"]="production"
+            await pt.preflight_after_failure(self.db)
+            self.fetch.assert_awaited_once()
+            self.db.products.bulk_write.assert_not_awaited()
+            self.write.assert_not_awaited()
+            cfg.return_value = SimpleNamespace(modified_count=0)
+            await pt.preflight_after_failure(self.db)
+            self.fetch.assert_awaited_once()

@@ -1163,6 +1163,8 @@ async def on_startup():
         check = await ebay.status(db)
         print("powertech-ready account=%s shop=%s scheduler_auth=%s" %
               (check["connected"], check["configured"], bool(WEBHOOK_SECRET)), flush=True)
+        if check["connected"] and check["configured"] and WEBHOOK_SECRET:
+            await powertech_stock.preflight_after_failure(db)
     # backfill cost_price for products imported before pricing rules existed
     await db.products.update_many({"cost_price": {"$exists": False}}, [{"$set": {"cost_price": "$price"}}])
 

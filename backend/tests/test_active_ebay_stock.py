@@ -99,7 +99,7 @@ class ActiveStockTests(unittest.IsolatedAsyncioTestCase):
     async def test_sku_less_rows_are_not_enriched_by_expensive_per_item_calls(self):
         def handler(req):
             if req.method == "GET":
-                return httpx.Response(200, json={"total": 0})
+                return httpx.Response(200, json={"total": "0"})
             self.assertEqual(req.headers["X-EBAY-API-CALL-NAME"], "GetSellerList")
             return page(classic("1") + classic("2", "19016-X3", title="Lotto di 3 router"))
         self.transport(handler)
@@ -107,6 +107,92 @@ class ActiveStockTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[0]["sku"], "")
         self.assertEqual(rows[1]["sku"], "19016-X3")
         self.assertFalse(rows[1]["blocked_reason"])  # validated in the supplier plan
+
+    async def test_gtin_enrichment_only_for_preselected_single_listings_max_eight(self):
+        requests = []
+        ean = "6941764460188"
+        def handler(req):
+            self.assertEqual(req.headers["X-EBAY-API-CALL-NAME"], "GetItem")
+            body = ET.fromstring(req.content)
+            self.assertEqual(body.findtext("{*}IncludeItemSpecifics"), "true")
+            item_id = body.findtext("{*}ItemID")
+            requests.append(item_id)
+            detail = (f"<ProductListingDetails><EAN>{ean}</EAN></ProductListingDetails>"
+                      if item_id != "2" else f"<ItemSpecifics><NameValueList><Name>EAN</Name>"
+                      f"<Value>{ean}</Value></NameValueList></ItemSpecifics>")
+            return xml("GetItem", classic(item_id, "S" + item_id, detail))
+        self.transport(handler)
+        excluded = [change(10, True), change(11, sku=" "), change(12, ean="12345678"),
+                    change(13, blocked_reason="varianti"), change(14, discovery_error=True)]
+        rows = [change(i) for i in range(1, 10)]
+        await sync.enrich_gtins(None, excluded + rows)
+        self.assertCountEqual(requests, [str(i) for i in range(1, 9)])
+        self.assertEqual([r["ean"] for r in rows], [ean] * 8 + [""])
+        self.assertEqual([r["ean"] for r in excluded], ["", "", "12345678", "", ""])
+
+    async def test_gtin_does_not_match_on_changed_identifiers_variants_lots_or_uncertainty(self):
+        def handler(req):
+            num = ET.fromstring(req.content).findtext("{*}ItemID")
+            details = "<ProductListingDetails><EAN>6941764460188</EAN></ProductListingDetails>"
+            extra = {"3": "<Variations/>", "4": "<LotSize>2</LotSize>",
+                     "8": "<ItemSpecifics><NameValueList><Name>EAN</Name><Value>12345678</Value>"
+                          "</NameValueList></ItemSpecifics>"}
+            item = classic("99" if num == "1" else num, "XXX" if num == "2" else "S" + num,
+                           details + extra.get(num, ""))
+            if num == "5":
+                item = item.replace("Italy", "France")
+            if num == "6":
+                item = item.replace("Active", "Completed")
+            if num == "7":
+                item = item.replace("FixedPriceItem", "Chinese")
+            return xml("GetItem", item)
+        self.transport(handler)
+        rows = [change(i) for i in range(1, 9)]
+        expected = [dict(r) for r in rows]
+        await sync.enrich_gtins(None, rows)
+        self.assertEqual(rows, expected)
+
+    async def test_gtin_no_fallback_on_failure_logs_only_numeric_error_and_operation(self):
+        def handler(req):
+            num = ET.fromstring(req.content).findtext("{*}ItemID")
+            if num == "1":
+                return httpx.Response(403, text="local-secret")
+            if num == "2":
+                return xml("GetItem", "<Errors><ErrorCode>931</ErrorCode><LongMessage>"
+                           "local-secret</LongMessage></Errors>", ack="Failure")
+            return xml("GetItem", "<Errors><ErrorCode>local-secret</ErrorCode></Errors>", ack="Failure")
+        self.transport(handler)
+        rows = [change(i) for i in range(1, 4)]
+        with self.assertLogs("active_ebay", level="WARNING") as logs:
+            await sync.enrich_gtins(None, rows)
+        self.assertTrue(all(not r["ean"] for r in rows))
+        self.assertCountEqual([r.getMessage() for r in logs.records], ["GetItem 403", "GetItem 931", "GetItem 200"])
+
+    async def test_write_failures_do_not_log_tokens_or_unsanitized_api_errors(self):
+        def handler(req):
+            if req.url.path == "/ws/api.dll":
+                return xml("ReviseInventoryStatus", "<Errors><ErrorCode>21999</ErrorCode>"
+                           "<LongMessage>local-secret</LongMessage></Errors>", ack="Failure")
+            return httpx.Response(200, json={"responses": [
+                {"sku": "S2", "offerId": "o2", "statusCode": 400, "errors": [
+                    {"errorId": 25001, "message": "local-secret"}]}]})
+        self.transport(handler)
+        with self.assertLogs("active_ebay", level="WARNING") as logs:
+            failed = await sync.update_quantities(None, [change(1), change(2, True)])
+        self.assertEqual(set(failed), {"1", "2"})
+        self.assertCountEqual([r.getMessage() for r in logs.records],
+                              ["ReviseInventoryStatus 21999", "bulkUpdatePriceQuantity 25001"])
+
+    async def test_http_inventory_failure_logs_only_numeric_status(self):
+        def handler(req):
+            if req.method == "POST":
+                return page(classic("1", "A"))
+            return httpx.Response(503, text="local-secret")
+        self.transport(handler)
+        with self.assertLogs("active_ebay", level="WARNING") as logs:
+            result = await sync.discover(None)
+        self.assertTrue(result[0]["discovery_error"])
+        self.assertEqual([r.getMessage() for r in logs.records], ["getInventoryItems 503"])
 
     async def test_trading_denial_retains_inventory_and_reports_gap(self):
         def handler(req):
