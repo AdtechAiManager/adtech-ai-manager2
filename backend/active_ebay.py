@@ -77,12 +77,13 @@ def _xml(call, **fields):
 
 async def _trade(client, token, body):
     call = body.tag.removesuffix("Request")
+    data = b'<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(body, encoding="utf-8")
     try:
         reply = await client.post(
-            TRADING_URL, content=ET.tostring(body, encoding="utf-8"),
+            TRADING_URL, content=data,
             headers={"X-EBAY-API-IAF-TOKEN": token, "X-EBAY-API-SITEID": "101",
                      "X-EBAY-API-CALL-NAME": call, "X-EBAY-API-COMPATIBILITY-LEVEL": TRADE_VERSION,
-                     "Content-Type": "text/xml; charset=utf-8"})
+                     "Content-Type": "text/xml", "Accept": "text/xml"})
     except httpx.HTTPError:
         _log_failure(call)
         raise
@@ -101,6 +102,13 @@ async def _trade(client, token, body):
         codes = {_number(e.text) for e in root.findall("Errors/ErrorCode")}
         for code in codes - {None} or {reply.status_code}:
             _log_failure(call, code)
+        if 5 in codes:
+            msg = root.findtext("Errors/LongMessage", "").lower()
+            hints = [w for w in ("xml", "prolog", "encoding", "exception", "character", "sax",
+                     "unexpected", "version", "expected", "namespace", "tag", "utf", "iaf", "token",
+                     "security", "invalid", "element", "prefix", "premature", "parse", "content",
+                     "start", "end", "request", "header", "missing", "null", "unauthorized") if w in msg]
+            print("powertech-check xml", hints, flush=True)
     if root.tag != call + "Response" or ack not in {"Success", "Warning", "PartialFailure"}:
         raise ebay.EbayError("Richiesta Trading API rifiutata")
     if call != "ReviseInventoryStatus" and ack == "PartialFailure":
@@ -196,7 +204,7 @@ async def _classics(client, token):
     for page in range(1, 1001):
         req = _xml("GetSellerList", DetailLevel="ReturnAll", IncludeVariations="true",
                    EndTimeFrom=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                   EndTimeTo=(now + timedelta(days=119)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+                   EndTimeTo=(now + timedelta(days=32)).strftime("%Y-%m-%dT%H:%M:%SZ"))
         pagination = ET.SubElement(req, "Pagination")
         ET.SubElement(pagination, "EntriesPerPage").text = "50"
         ET.SubElement(pagination, "PageNumber").text = str(page)
@@ -274,8 +282,10 @@ async def _offers(db, client, token, item):
     return rows
 
 
-async def _inventory(db, client, token):
+async def _inventory(db, client, token, eligible=None):
     products = [item async for item in _pages(db, client, token, "inventory_item", "inventoryItems")]
+    if eligible:
+        products = [p for p in products if eligible(p)]
     rows, unresolved = {}, set()
     # getOffers is SKU-based. Bound parallel calls and retain successful
     # offers if any single SKU lookup is unavailable.
@@ -307,11 +317,11 @@ def _unsafe(row):
     return ""
 
 
-async def discover(db) -> list[dict]:
+async def discover(db, eligible=None) -> list[dict]:
     token = await ebay._access_token(db)
     async with httpx.AsyncClient(timeout=25) as client:
         classics, inventory = await asyncio.gather(
-            _classics(client, token), _inventory(db, client, token), return_exceptions=True)
+            _classics(client, token), _inventory(db, client, token, eligible), return_exceptions=True)
         issues = []
         if isinstance(classics, Exception):
             print("powertech-check Trading error", type(classics).__name__, flush=True)
