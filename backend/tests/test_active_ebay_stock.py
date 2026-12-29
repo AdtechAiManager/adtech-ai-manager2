@@ -62,6 +62,8 @@ class ActiveStockTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(req.url.host, "api.ebay.com")
             if req.url.path == "/ws/api.dll":
                 self.assertEqual(req.headers["X-EBAY-API-SITEID"], "101")
+                self.assertEqual(req.headers["Content-Type"], "text/xml")
+                self.assertTrue(req.content.startswith(b'<?xml version="1.0" encoding="utf-8"?>'))
                 root = ET.fromstring(req.content)
                 number = root.findtext("{*}Pagination/{*}PageNumber")
                 calls.append(number)
@@ -107,6 +109,20 @@ class ActiveStockTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[0]["sku"], "")
         self.assertEqual(rows[1]["sku"], "19016-X3")
         self.assertFalse(rows[1]["blocked_reason"])  # validated in the supplier plan
+
+    async def test_only_eligible_inventory_products_request_offers(self):
+        called = []
+        def handler(req):
+            if req.method == "POST":
+                return page(classic("1","23999"))
+            if req.url.path.endswith("/inventory_item"):
+                return httpx.Response(200, json={"inventoryItems":[inventory("unrelated"),inventory("23999")]})
+            called.append(req.url.params["sku"])
+            return httpx.Response(200, json={"offers": [offer("1","23999")]})
+        self.transport(handler)
+        rows = await sync.discover(None, lambda p:p["sku"] == "23999")
+        self.assertEqual(called, ["23999"])
+        self.assertEqual(rows[0]["offer_id"],"o1")
 
     async def test_gtin_enrichment_only_for_preselected_single_listings_max_eight(self):
         requests = []

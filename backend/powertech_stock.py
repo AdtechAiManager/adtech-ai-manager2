@@ -245,7 +245,16 @@ async def snapshot(db):
                 {"_id": 0, "id": 1, "sku": 1, "quantity": 1, "ean": 1})]
     linked = [x async for x in db.listings.find({"mode": "live", "status": {"$ne": "ENDED"}},
               {"_id": 0, "ebay_item_id": 1, "product_id": 1})]
-    active = await active_ebay.discover(db)
+    def eligible(item):
+        # Never request offers for unrelated Inventory SKUs. The classic list
+        # still covers the whole shop, including the originally unlinked stock.
+        key = LABEL.fullmatch((item.get("sku") or "").strip())
+        product = item.get("product") or {}
+        return bool((key and key[1] in rows)
+                    or "fire tv" in (product.get("title") or "").lower()
+                    or any(gtin(code) == gtin("840414634510") for code in product.get("ean") or []))
+
+    active = await active_ebay.discover(db, eligible)
     stats = Counter()
     for row in active:
         if row.get("blocked_reason"):
@@ -342,7 +351,7 @@ async def preflight_after_failure(db):
     if not release or os.getenv("VERCEL_ENV") != "production":
         return
     try:
-        async with asyncio.timeout(45):
+        async with asyncio.timeout(60):
             claimed = await db.app_config.update_one(
                 {"_id": JOB, "last_status": {"$in": ["error", "warning"]},
                  "preflight_sha": {"$ne": release}, "lease": {"$lte": time()}},
