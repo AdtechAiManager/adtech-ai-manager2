@@ -15,7 +15,7 @@
   "schedules": {
     "powertech-stock": {
       "path": "/api/cron/sync-stock",
-      "schedule": "*/30 * * * *",
+      "schedule": "8,38 * * * *",
       "requestMethod": "POST"
     }
   }

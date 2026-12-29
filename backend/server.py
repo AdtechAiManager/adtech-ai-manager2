@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional
 import httpx
 from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
-from fastapi.responses import PlainTextResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, ConfigDict, Field
 from pymongo import ASCENDING, DESCENDING, IndexModel
@@ -25,6 +25,7 @@ ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
 
 import ebay  # noqa: E402  (reads env after load_dotenv)
+import stock_page  # noqa: E402
 import powertech_stock  # noqa: E402
 import notifier  # noqa: E402
 from auth import build_auth  # noqa: E402
@@ -95,6 +96,8 @@ auth_router, require_user, seed_admin = build_auth(db)
 api_router.dependencies.append(Depends(require_user))
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+# Supplier authentication can be in the query string. Do not log request URLs.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
@@ -573,8 +576,8 @@ async def fetch_source(source_id: str):
     except HTTPException:
         raise
     except Exception as exc:
-        await log_event("fetch", "error", f"Errore CSV: {exc}", {"source_id": source_id})
-        raise HTTPException(400, str(exc)) from exc
+        await log_event("fetch", "error", "Errore durante il caricamento del CSV", {"source_id": source_id})
+        raise HTTPException(400, "CSV non disponibile o non valido.") from exc
     oos = res.pop("_oos")
     # CSV imports only refresh the local catalog. eBay changes use the stock-only job.
     await _notify_out_of_stock(oos)
@@ -871,6 +874,20 @@ async def list_listings():
 
 
 # -- Routes: Stock sync --
+@app.get("/ebay", include_in_schema=False)
+async def ebay_return():
+    return RedirectResponse("/api/powertech")
+
+
+@public_router.get("/powertech", include_in_schema=False)
+async def stock_control_page():
+    # Static shell only. The session, the stock data and every operation are authenticated.
+    return HTMLResponse(stock_page.PAGE, headers={
+        "Cache-Control": "no-store", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer",
+        "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+    })
+
+
 @api_router.get("/sync/powertech/status")
 async def powertech_status():
     return await powertech_stock.get_status(db)
@@ -1141,6 +1158,11 @@ app.add_middleware(
 async def on_startup():
     app.state.index_task = asyncio.create_task(ensure_indexes())
     await seed_admin()
+    if os.getenv("VERCEL_ENV") == "production":
+        # No tokens or supplier URLs in runtime diagnostics.
+        check = await ebay.status(db)
+        print("powertech-ready account=%s shop=%s scheduler_auth=%s" %
+              (check["connected"], check["configured"], bool(WEBHOOK_SECRET)), flush=True)
     # backfill cost_price for products imported before pricing rules existed
     await db.products.update_many({"cost_price": {"$exists": False}}, [{"$set": {"cost_price": "$price"}}])
 

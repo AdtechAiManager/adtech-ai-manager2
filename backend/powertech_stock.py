@@ -58,6 +58,10 @@ async def select_source(db):
     if explicit:
         sources = [s for s in sources if s.get("id") == explicit]
     if len(sources) > 1:
+        configured = os.environ.get("POWERTECH_CSV_URL", "")
+        same = [s for s in sources if s.get("url") == configured]
+        if len(same) == 1:
+            return same[0]
         raise StopSync("Più fonti Power Tech. Selezionare quella corretta con POWERTECH_SOURCE_ID.")
     if sources:
         return sources[0]
