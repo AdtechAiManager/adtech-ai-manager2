@@ -219,6 +219,19 @@ def empty(message="", errors=0):
             "message": message, "changes": []}
 
 
+async def check_missing_gtins(db, rows, active):
+    """Only request the detail for historically conflicting products lacking a current GTIN."""
+    candidates = []
+    for item in active:
+        key = LABEL.fullmatch((item.get("sku") or "").strip())
+        if (key and key[1] in CHECK_GTIN and rows.get(key[1], {}).get("ean")
+                and not item.get("ean") and not item.get("offer_id") and not item.get("blocked_reason")
+                and item.get("item_id") not in EXCLUDED_ITEMS):
+            candidates.append(item)
+    if candidates:
+        await active_ebay.enrich_gtins(db, candidates)
+
+
 async def snapshot(db):
     connection = await ebay.status(db)
     if not connection["configured"] or not connection["connected"]:
@@ -233,6 +246,16 @@ async def snapshot(db):
     linked = [x async for x in db.listings.find({"mode": "live", "status": {"$ne": "ENDED"}},
               {"_id": 0, "ebay_item_id": 1, "product_id": 1})]
     active = await active_ebay.discover(db)
+    stats = Counter()
+    for row in active:
+        if row.get("blocked_reason"):
+            stats["blocked"] += 1
+        match = LABEL.fullmatch((row.get("sku") or "").strip())
+        if match and match[1] in rows:
+            stats["pt_codes"] += 1
+    print(f"powertech-check local_pt={len(products)} linked={len(linked)} "
+          f"remote={source['id'] != 'powertech-env'} types={dict(stats)}", flush=True)
+    await check_missing_gtins(db, rows, active)
     issues = [i["blocked_reason"] for i in active if i.get("discovery_error")]
     matched, skipped = plan(rows, active, products, linked)
     changes = [r for r in matched if r["target"] != r["quantity"]]
@@ -313,6 +336,35 @@ async def get_status(db):
     return {**status, "interval_minutes": 30}
 
 
+async def preflight_after_failure(db):
+    """Run a bounded read-only health check on a new production release after a failed job."""
+    release = os.getenv("VERCEL_GIT_COMMIT_SHA")
+    if not release or os.getenv("VERCEL_ENV") != "production":
+        return
+    try:
+        async with asyncio.timeout(45):
+            claimed = await db.app_config.update_one(
+                {"_id": JOB, "last_status": {"$in": ["error", "warning"]},
+                 "preflight_sha": {"$ne": release}, "lease": {"$lte": time()}},
+                {"$set": {"preflight_sha": release}})
+            if not claimed.modified_count:
+                return
+            print("powertech-check preflight", flush=True)
+            async with httpx.AsyncClient(timeout=10) as client:
+                try:
+                    token = await ebay._access_token(db)
+                    req = active_ebay._xml("GetUserPreferences", ShowOutOfStockControlPreference="true")
+                    pref = await active_ebay._trade(client, token, req)
+                    print("powertech-check zero_enabled", pref.findtext("OutOfStockControlPreference") == "true", flush=True)
+                except Exception as exc:
+                    print("powertech-check preferences", type(exc).__name__, flush=True)
+            result = await execute(db, False)
+            print("powertech-check", {k: result[k] for k in ("matched", "changed", "skipped",
+                  "rows", "errors", "reasons", "message") if k in result}, flush=True)
+    except Exception as exc:
+        print("powertech-check unavailable", type(exc).__name__, flush=True)
+
+
 async def run(db, log_event, *, scheduled=False):
     """Atomic lock and half-hour deduplication across concurrent serverless instances."""
     start = time()
@@ -346,5 +398,6 @@ async def run(db, log_event, *, scheduled=False):
     await db.app_config.update_one({"_id": JOB, "owner": run_id}, {"$set": final})
     await log_event("cron" if scheduled else "stock_sync", state, message,
                     {**result, "run_id": run_id, "job": JOB})
-    print(f"powertech-stock {state} {message}", flush=True)
+    print(f"powertech-stock {state} {message} Righe={result.get('rows', 0)} "
+          f"Esclusioni={result.get('reasons', {})}", flush=True)
     return result
