@@ -14,8 +14,8 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
-from fastapi.responses import PlainTextResponse, RedirectResponse
+from fastapi import APIRouter, Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, ConfigDict, Field
 from pymongo import ASCENDING, DESCENDING, IndexModel
@@ -25,6 +25,8 @@ ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
 
 import ebay  # noqa: E402  (reads env after load_dotenv)
+import stock_page  # noqa: E402
+import powertech_stock  # noqa: E402
 import notifier  # noqa: E402
 from auth import build_auth  # noqa: E402
 from bulk_publication import build_bulk_publication_router  # noqa: E402
@@ -37,7 +39,7 @@ APP_URL = os.environ.get("APP_PUBLIC_URL", "")
 mongo_url = os.environ["MONGO_URL"]
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ["DB_NAME"]]
-WEBHOOK_SECRET = os.environ.get("WEBHOOK_CRON_SECRET", "")
+WEBHOOK_SECRET = os.environ.get("CRON_SECRET") or os.environ.get("WEBHOOK_CRON_SECRET", "")
 
 
 # Mock product images for demo flows
@@ -94,6 +96,8 @@ auth_router, require_user, seed_admin = build_auth(db)
 api_router.dependencies.append(Depends(require_user))
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+# Supplier authentication can be in the query string. Do not log request URLs.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
@@ -572,10 +576,10 @@ async def fetch_source(source_id: str):
     except HTTPException:
         raise
     except Exception as exc:
-        await log_event("fetch", "error", f"Errore CSV: {exc}", {"source_id": source_id})
-        raise HTTPException(400, str(exc)) from exc
+        await log_event("fetch", "error", "Errore durante il caricamento del CSV", {"source_id": source_id})
+        raise HTTPException(400, "CSV non disponibile o non valido.") from exc
     oos = res.pop("_oos")
-    await _sync_listings()
+    # CSV imports only refresh the local catalog. eBay changes use the stock-only job.
     await _notify_out_of_stock(oos)
     return res
 
@@ -870,68 +874,33 @@ async def list_listings():
 
 
 # -- Routes: Stock sync --
-async def _sync_all_stock() -> dict:
-    sources = await db.csv_sources.find({}, {"_id": 0}).to_list(500)
-    totals = {"sources": 0, "imported": 0, "updated": 0, "rows": 0, "went_out_of_stock": 0}
-    oos: List[dict] = []
-    for s in sources:
-        try:
-            r = await _import_source(s["id"])
-            oos.extend(r.pop("_oos"))
-            totals["sources"] += 1
-            totals["imported"] += r["imported"]
-            totals["updated"] += r["updated"]
-            totals["rows"] += r["rows"]
-        except Exception as exc:
-            await log_event("stock_sync", "error", f"Errore sync {s['name']}: {exc}", {"source_id": s["id"]})
-    totals["went_out_of_stock"] = len(oos)
-    totals.update(await _sync_listings())
-    await log_event("stock_sync", "success", "Sync stock completato", totals)
-    await _notify_out_of_stock(oos)
-    return totals
+@app.get("/ebay", include_in_schema=False)
+async def ebay_return():
+    return RedirectResponse("/api/powertech")
 
 
-async def _sync_listings() -> dict:
-    """Align every non-ended listing with its product's current price/stock."""
-    live_items: List[dict] = []
-    mock_count = 0
-    async for lst in db.listings.find({"status": {"$ne": "ENDED"}}, {"_id": 0}):
-        prod = await db.products.find_one({"id": lst["product_id"]}, {"_id": 0})
-        if not prod:
-            continue
-        if lst.get("mode") == "live":
-            if not lst.get("offer_id"):
-                continue
-            live_items.append({"listing_id": lst["id"], "sku": prod["sku"], "offer_id": lst["offer_id"],
-                               "quantity": prod["quantity"], "price": prod["price"]})
-            continue
-        await db.listings.update_one({"id": lst["id"], "status": {"$ne": "ENDED"}}, {"$set": {
-            "price": prod["price"], "quantity": prod["quantity"],
-            "status": _stock_status(prod["quantity"]), "last_synced_at": now_iso()}})
-        mock_count += 1
-    live_ok, live_err = 0, 0
-    if live_items:
-        try:
-            res = await ebay.update_price_quantity(db, live_items)
-            failed_skus = {r.get("sku") for r in res["responses"] if int(r.get("statusCode", 200)) >= 400}
-        except ebay.EbayError as exc:
-            failed_skus = {it["sku"] for it in live_items}
-            await log_event("stock_sync", "error", f"Errore aggiornamento eBay: {exc}")
-        for it in live_items:
-            ok = it["sku"] not in failed_skus
-            upd = {"last_synced_at": now_iso(), "error": None if ok else "Aggiornamento eBay fallito"}
-            if ok:
-                upd.update({"price": it["price"], "quantity": it["quantity"], "status": _stock_status(it["quantity"])})
-                live_ok += 1
-            else:
-                live_err += 1
-            await db.listings.update_one({"id": it["listing_id"], "status": {"$ne": "ENDED"}}, {"$set": upd})
-    return {"listings_mock": mock_count, "listings_live": live_ok, "listings_live_errors": live_err}
+@public_router.get("/powertech", include_in_schema=False)
+async def stock_control_page():
+    # Static shell only. The session, the stock data and every operation are authenticated.
+    return HTMLResponse(stock_page.PAGE, headers={
+        "Cache-Control": "no-store", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer",
+        "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+    })
+
+
+@api_router.get("/sync/powertech/status")
+async def powertech_status():
+    return await powertech_stock.get_status(db)
+
+
+@api_router.post("/sync/powertech/preview")
+async def powertech_preview():
+    return await powertech_stock.execute(db, False)
 
 
 @api_router.post("/sync/stock")
 async def sync_stock_now():
-    return await _sync_all_stock()
+    return await powertech_stock.run(db, log_event)
 
 
 @api_router.get("/sync/logs", response_model=List[SyncLog])
@@ -1156,21 +1125,15 @@ def _verify_bearer(auth: Optional[str]) -> None:
 
 
 @public_router.post("/cron/sync-stock")
-async def cron_sync_stock(
-    background: BackgroundTasks,
-    authorization: Optional[str] = Header(default=None),
-    x_webhook_id: Optional[str] = Header(default=None),
-):
-    # Cron endpoints must ack 2xx immediately; enqueue/background the actual work.
+async def cron_sync_stock(authorization: Optional[str] = Header(default=None)):
     _verify_bearer(authorization)
-    run_id = x_webhook_id or str(uuid.uuid4())
-    # idempotency: skip if run_id already handled
-    existing = await db.sync_logs.find_one({"details.run_id": run_id, "kind": "cron"}, {"_id": 0})
-    if existing:
-        return {"accepted": True, "duplicate": True, "run_id": run_id}
-    await log_event("cron", "info", "Cron ricevuto - hourly stock sync", {"run_id": run_id})
-    background.add_task(_sync_all_stock)
-    return {"accepted": True, "run_id": run_id}
+    if os.getenv("VERCEL_ENV", "production") != "production":
+        raise HTTPException(403, "Solo in produzione")
+    # Await the real work. A 2xx acknowledgement alone does not guarantee completion.
+    report = await powertech_stock.run(db, log_event, scheduled=True)
+    if report["errors"]:
+        raise HTTPException(503, "Verificare il registro Power Tech.")
+    return {k: report[k] for k in ("matched", "updated", "skipped", "errors")}
 
 
 # -- Mount & middleware --
@@ -1195,6 +1158,11 @@ app.add_middleware(
 async def on_startup():
     app.state.index_task = asyncio.create_task(ensure_indexes())
     await seed_admin()
+    if os.getenv("VERCEL_ENV") == "production":
+        # No tokens or supplier URLs in runtime diagnostics.
+        check = await ebay.status(db)
+        print("powertech-ready account=%s shop=%s scheduler_auth=%s" %
+              (check["connected"], check["configured"], bool(WEBHOOK_SECRET)), flush=True)
     # backfill cost_price for products imported before pricing rules existed
     await db.products.update_many({"cost_price": {"$exists": False}}, [{"$set": {"cost_price": "$price"}}])
 

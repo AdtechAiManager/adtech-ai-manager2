@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { api, formatApiError } from "@/lib/api";
 import { Badge } from "@/components/ui/badge";
-import { ShoppingBag, RefreshCw, Trash2 } from "lucide-react";
+import { ShoppingBag, Trash2 } from "lucide-react";
+import { PowerTechSync } from "./Dashboard";
 import { Button } from "@/components/ui/button";
 import { AlertDialog, AlertDialogContent, AlertDialogHeader, AlertDialogTitle, AlertDialogDescription, AlertDialogFooter, AlertDialogCancel } from "@/components/ui/alert-dialog";
 import { toast } from "sonner";
@@ -25,16 +26,6 @@ export default function Listings() {
   };
   useEffect(() => { load(); }, []);
 
-  const resync = async () => {
-    setLoading(true);
-    try {
-      await api.post("/sync/stock");
-      toast.success("Sync eseguito");
-      load();
-    } catch { toast.error("Errore sync"); }
-    finally { setLoading(false); }
-  };
-
   const endListing = async () => {
     if (!toEnd || ending) return;
     setEnding(true);
@@ -54,15 +45,11 @@ export default function Listings() {
 
   return (
     <div className="space-y-6 max-w-[1500px]">
-      <div className="flex items-start justify-between gap-6 flex-wrap">
-        <div>
-          <h2 className="font-heading text-3xl font-semibold tracking-tight">Inserzioni eBay</h2>
-          <p className="text-[#6B7280] mt-1">Inserzioni pubblicate. Stock e prezzo sono allineati dal CSV fornitore ogni ora.</p>
-        </div>
-        <Button data-testid="listings-resync" onClick={resync} disabled={loading || ending} variant="outline">
-          <RefreshCw className={`w-4 h-4 mr-2 ${loading ? "animate-spin" : ""}`} /> Risincronizza
-        </Button>
+      <div>
+        <h2 className="font-heading text-3xl font-semibold tracking-tight">Inserzioni eBay</h2>
+        <p className="text-[#6B7280] mt-1">La sincronizzazione modifica solo le quantità delle inserzioni abbinate a Power Tech. I prezzi restano invariati.</p>
       </div>
+      <PowerTechSync testId="listings-resync" onComplete={load} busy={loading} setBusy={setLoading} disabled={ending} />
 
       <div className="bg-white border border-[#E5E7EB] rounded-xl overflow-hidden">
         {listings.length === 0 ? (

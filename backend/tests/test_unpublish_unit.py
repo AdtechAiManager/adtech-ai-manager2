@@ -77,28 +77,28 @@ class UnpublishTests(unittest.IsolatedAsyncioTestCase):
 
 class SyncTerminationTests(unittest.IsolatedAsyncioTestCase):
     async def test_in_flight_sync_cannot_restore_an_ended_listing(self):
-        row = {'id': 'listing-1', 'product_id': 'product-1', 'mode': 'live', 'offer_id': 'offer-1', 'status': 'ACTIVE'}
+        import powertech_stock as pt
+        listing = {"item_id": "123", "target": 5}
+        terminal = {"status": "ACTIVE", "price": 49.90}
 
-        class Listings:
-            def find(self, *args):
-                async def rows():
-                    yield row.copy()
-                return rows()
+        async def change(*args):
+            terminal["status"] = "ENDED"
+            return {}
 
-            async def update_one(self, query, update):
-                self.last_query = query
-                if query.get('status') == {'$ne': 'ENDED'} and row['status'] == 'ENDED':
-                    return
-                row.update(update['$set'])
+        async def write(ops, **kwargs):
+            self.assertEqual(len(ops), 1)
+            query = ops[0]._filter
+            self.assertEqual(query["status"], {"$ne": "ENDED"})
+            self.assertEqual(query["ebay_item_id"], "123")
+            self.assertNotIn("price", ops[0]._doc["$set"])
+            if terminal["status"] != query["status"]["$ne"]:
+                terminal.update(ops[0]._doc["$set"])
 
-        async def update_stock(*args):
-            row['status'] = 'ENDED'
-            return {'responses': []}
-
-        listings = Listings()
-        db = SimpleNamespace(listings=listings, products=SimpleNamespace(find_one=AsyncMock(return_value={'sku': 'SKU-1', 'quantity': 1, 'price': 9.9})))
-        sync = load_function('_sync_listings', {'db': db, 'ebay': SimpleNamespace(update_price_quantity=update_stock, EbayError=ebay.EbayError),
-                                              'now_iso': lambda: 'now', 'log_event': AsyncMock(), '_stock_status': lambda quantity: 'ACTIVE'})
-        await sync()
-        self.assertEqual(row['status'], 'ENDED')
-        self.assertEqual(listings.last_query['status'], {'$ne': 'ENDED'})
+        from unittest.mock import patch
+        db = SimpleNamespace(listings=SimpleNamespace(bulk_write=AsyncMock(side_effect=write)))
+        with patch.object(pt.ebay, "status", AsyncMock(return_value={"connected_at": "grant"})), \
+                patch.object(pt.active_ebay, "update_quantities", side_effect=change):
+            await pt.apply_snapshot(db, {"errors": 0, "matched": 1}, {"connected_at": "grant"},
+                                    [], {}, [listing], [listing])
+        db.listings.bulk_write.assert_awaited_once()
+        self.assertEqual(terminal, {"status": "ENDED", "price": 49.90})
