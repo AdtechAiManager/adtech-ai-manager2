@@ -24,8 +24,7 @@ HOST = "csv.powertechstore.com"
 JOB = "powertech-stock"
 MAX_BYTES = 48 * 1024 * 1024
 # Curated exceptions for this store. An identity check is still required on every run.
-EXCLUDED_ITEMS = {"257807169499", "257903790017", "257903797615", "257851396607",
-                  "257850756451", "257855344656"}
+EXCLUDED_ITEMS = {"257807169499", "257903790017", "257903797615", "257851396607"}
 PACKS = {"257913130492": ("47934", 5), "257913130494": ("18858", 10), "257909722414": ("19016", 3)}
 CHECK_GTIN = {"44790", "35322", "46949", "42153", "38565", "49451", "43925", "18058"}
 DISABLED_LABELS = {"10876-X5", "12773-X5", "29907-X5", "32477-X5", "40175-X3", "41205-X5"}
@@ -123,6 +122,7 @@ def parse_feed(content, previous=0):
             rows.pop(sku, None)
         else:
             rows[sku] = {"stock": max(0, int(re.split("[.,]", qty)[0])), "ean": gtin(data["EAN"]),
+                         "weight": data.get("Peso","").strip(),
                          "name": data["Nome_Articolo"].strip(), "mpn": data.get("CodiceProduttore", "").strip()}
         seen.add(sku)
     if not rows or len(rows) < previous * 0.8 or not any(r["stock"] for r in rows.values()):
@@ -136,6 +136,8 @@ def plan(rows, active, products, linked):
     by_sku = {p["sku"]: p for p in products}
     links = {str(l["ebay_item_id"]): by_id.get(l["product_id"]) for l in linked}
     ids = Counter(str(it.get("item_id", "")) for it in active)
+    candidate_counts = Counter(m[1] for it in active
+                               if (m := LABEL.fullmatch((it.get("sku") or "").strip())))
     grouped, ignored = defaultdict(list), Counter()
     for item in active:
         if item.get("discovery_error"):
@@ -170,7 +172,7 @@ def plan(rows, active, products, linked):
         if not ref:
             ignored["assente_nel_csv"] += 1
             continue
-        if not item_id.isdigit() or ids[item_id] != 1 or item.get("blocked_reason"):
+        if not item_id.isdigit() or ids[item_id] != 1:
             ignored["tipo_non_gestibile"] += 1
             continue
         if linked_product and linked_product["sku"] != sku:
@@ -182,13 +184,23 @@ def plan(rows, active, products, linked):
             continue
         product = by_sku.get(sku, {})
         codes = {c for c in (gtin(item.get("ean")), gtin(product.get("ean")), ref["ean"]) if c}
-        if sku in CHECK_GTIN and (not ref["ean"] or ref["ean"] != gtin(item.get("ean"))):
+        validated = None
+        if item_id in stock_review.BY_ID:
+            validated = stock_review.review(item, sku, ref, units, codes)
+            if not validated:
+                ignored["dettagli_da_verificare"] += 1
+                continue
+            item = {**item, **validated}
+        if item.get("blocked_reason"):
+            ignored["tipo_non_gestibile"] += 1
+            continue
+        if not validated and sku in CHECK_GTIN and (not ref["ean"] or ref["ean"] != gtin(item.get("ean"))):
             ignored["ean_da_verificare"] += 1
             continue
         if item_id == "257688362295" and (sku != "50659" or ref["ean"] != gtin("840414634510")):
             ignored["identita_da_verificare"] += 1
             continue
-        if len(codes) > 1:
+        if not validated and len(codes) > 1:
             ignored["ean_diverso"] += 1
             continue
         # A manufacturer's retail pack is one PT unit. Extra seller bundles require a SKU suffix.
@@ -204,11 +216,25 @@ def plan(rows, active, products, linked):
         if ref["mpn"].upper() == "B0DJGCX6Q2" or "B0DJGCX6Q2" in ref["name"].upper():
             cap = 1
         target = min(cap, ref["stock"] // units)
+        if item.get("hold"):
+            # Never reactivate an item with unresolved shipping or specification data.
+            target = 0
         grouped[sku].append({**item, "item_id": item_id, "supplier_sku": sku, "target": target})
 
     matches = []
-    for group in grouped.values():
-        if len(group) > 1:
+    for sku, group in grouped.items():
+        if sku in active_ebay.PAIRS:
+            primary, secondary = active_ebay.PAIRS[sku]
+            indexed = {r["item_id"]: r for r in group}
+            if (candidate_counts[sku] != 2 or len(group) != 2 or set(indexed) != {primary, secondary}
+                    or not all(r.get("reviewed") and r["sku"] == sku for r in group)):
+                ignored["coppia_da_verificare"] += len(group)
+                continue
+            indexed[secondary].update(target=0, standby=True)
+            for record in group:
+                record.update(pair_primary=primary, pair_secondary_zero=indexed[secondary]["quantity"] == 0)
+            matches.extend(group)
+        elif len(group) > 1:
             ignored["duplicata"] += len(group)
         else:
             matches.extend(group)
@@ -227,13 +253,13 @@ async def check_missing_gtins(db, rows, active):
         key = LABEL.fullmatch((item.get("sku") or "").strip())
         if (key and key[1] in CHECK_GTIN and rows.get(key[1], {}).get("ean")
                 and not item.get("ean") and not item.get("offer_id") and not item.get("blocked_reason")
-                and item.get("item_id") not in EXCLUDED_ITEMS):
+                and item.get("item_id") not in EXCLUDED_ITEMS and item.get("item_id") not in stock_review.BY_ID):
             candidates.append(item)
     if candidates:
         await active_ebay.enrich_gtins(db, candidates)
 
 
-async def snapshot(db, *, audit=False):
+async def snapshot(db):
     connection = await ebay.status(db)
     if not connection["configured"] or not connection["connected"]:
         raise StopSync("Collega l’account venditore eBay in produzione.")
@@ -266,15 +292,27 @@ async def snapshot(db, *, audit=False):
     print(f"powertech-check local_pt={len(products)} linked={len(linked)} "
           f"remote={source['id'] != 'powertech-env'} types={dict(stats)}", flush=True)
     await check_missing_gtins(db, rows, active)
+    await stock_review.fetch_details(db, active)
     issues = [i["blocked_reason"] for i in active if i.get("discovery_error")]
     matched, skipped = plan(rows, active, products, linked)
     missing, other = stock_review.reconciliation(active, rows, matched, LABEL)
     print(f"pt-reconcile missing={len(missing)} outside={len(other)}", flush=True)
-    if audit:
-        print("pt-reconcile alternate_ids", [k for k in other if k.isdigit()], flush=True)
-        await stock_review.inspect_exceptions(db, missing, rows)
+    reviewed = [r for r in matched if r.get("reviewed")]
+    holds = [{"id":r["item_id"],"reason":r["hold"],"stock":rows[r["supplier_sku"]]["stock"]}
+             for r in reviewed if r.get("hold")]
+    standby = [r["item_id"] for r in reviewed if r.get("standby")]
+    pending = sorted(set(missing) & set(stock_review.BY_ID))
+    if pending:
+        issues.append(f"{len(pending)} abbinamenti Power Tech richiedono verifica.")
+    if any(entry["stock"] > 0 for entry in holds):
+        issues.append("Riassortimento sospeso per dati prodotto o spedizione discordanti.")
+    print("pt-validation", len(reviewed), "pending", pending, "standby", len(standby),
+          "holds", [r["id"] for r in holds],
+          "changes", [(r["item_id"], r["quantity"], r["target"]) for r in reviewed
+                      if r["target"] != r["quantity"]], flush=True)
     changes = [r for r in matched if r["target"] != r["quantity"]]
-    result = {**empty(), "unmatched_codes": len(missing), "other_matches": len(other), "rows": len(rows), "invalid_rows": bad, "source_id": source["id"],
+    result = {**empty(), "reviewed":len(reviewed), "holds":holds, "standby":standby, "pending":pending,
+              "unmatched_codes": len(missing), "other_matches": len(other), "rows": len(rows), "invalid_rows": bad, "source_id": source["id"],
               "matched": len(matched), "changed": len(changes), "skipped": sum(skipped.values()),
               "reasons": skipped, "errors": len(issues), "message": " ".join(issues),
               "changes": [{k: r[k] for k in ("item_id", "sku", "quantity", "target", "title")}
@@ -301,8 +339,21 @@ async def apply_snapshot(db, result, connection, products, rows, matched, change
     if ops:
         await db.products.bulk_write(ops, ordered=False)
     failed = await active_ebay.update_quantities(db, changes) if changes else {}
+    verification = [dict(r) for r in changes if r.get("reviewed") and r["item_id"] not in failed]
+    if verification:
+        try:
+            await stock_review.fetch_details(db, verification, verify_quantity=True)
+        except (ebay.EbayError, httpx.HTTPError):
+            logging.warning("Power Tech: lettura di conferma non disponibile")
+        for r in verification:
+            if r.get("observed_quantity") != r["target"]:
+                failed[r["item_id"]] = "Quantità da ricontrollare dopo la revisione."
     result["errors"] += len(failed)
     result["updated"] = len(changes) - len(failed)
+    reviewed_changes = [r["item_id"] for r in changes if r.get("reviewed")]
+    if reviewed_changes:
+        print("pt-result confirmed", [k for k in reviewed_changes if k not in failed],
+              "unconfirmed", [k for k in reviewed_changes if k in failed], flush=True)
     if failed:
         result["failures"] = failed
         result["message"] += " " + " ".join(dict.fromkeys(failed.values()))
@@ -320,10 +371,10 @@ async def apply_snapshot(db, result, connection, products, rows, matched, change
         await db.listings.bulk_write(stamps, ordered=False)
 
 
-async def execute(db, apply, *, audit=False):
+async def execute(db, apply):
     try:
         async with asyncio.timeout(230):
-            result, *inputs = await snapshot(db, audit=audit and not apply)
+            result, *inputs = await snapshot(db)
             if apply:
                 await apply_snapshot(db, result, *inputs)
             return result
@@ -352,7 +403,7 @@ async def get_status(db):
 
 
 async def preflight_after_failure(db):
-    """Run a bounded read-only health check on a new production release after a failed job."""
+    """Check mappings once after changing verification rules or deploying a fix for a failed run."""
     release = os.getenv("VERCEL_GIT_COMMIT_SHA")
     if not release or os.getenv("VERCEL_ENV") != "production":
         return
@@ -360,9 +411,9 @@ async def preflight_after_failure(db):
         async with asyncio.timeout(60):
             claimed = await db.app_config.update_one(
                 {"_id": JOB, "$or": [{"last_status": {"$in": ["error", "warning"]}},
-                                      {"review_version": {"$ne": 1}, "last_status": "success"}],
+                                      {"review_version": {"$ne": 2}, "last_status": "success"}],
                  "preflight_sha": {"$ne": release}, "lease": {"$lte": time()}},
-                {"$set": {"preflight_sha": release, "review_version": 1}})
+                {"$set": {"preflight_sha": release, "review_version": 2}})
             if not claimed.modified_count:
                 return
             print("powertech-check preflight", flush=True)
@@ -374,7 +425,7 @@ async def preflight_after_failure(db):
                     print("powertech-check zero_enabled", pref.findtext("OutOfStockControlPreference") == "true", flush=True)
                 except Exception as exc:
                     print("powertech-check preferences", type(exc).__name__, flush=True)
-            result = await execute(db, False, audit=True)
+            result = await execute(db, False)
             print("powertech-check", {k: result[k] for k in ("matched", "changed", "skipped",
                   "rows", "errors", "reasons", "message") if k in result}, flush=True)
     except Exception as exc:
