@@ -9,7 +9,7 @@ CSV = HEADER + (
     "12345|Camera|'123456789012|42,000000|10|54,50|Q1\r\n"
     "23456|Tablet||0,000000|36|329|W1\r\n"
     "34567|Monitor||-1,000000|10|99|MM\r\n"
-    "19016|WiFi||14,000000|0|3|USB\r\n"
+    "19016|WiFi|6935364050696|14,000000|0|3|TL-WN823N\r\n"
     "50659|Fire TV Stick HD|'840414634510|3,000000|0|30|B0DJGCX6Q2\r\n"
     "50872|BaByliss||18,000000|0|50|AS965E\r\n")
 URL = "https://csv.powertechstore.com/?example=private"
@@ -26,7 +26,9 @@ class TestPlan(unittest.TestCase):
 
     def test_singles_lots_and_reserved_caps(self):
         active = [item("PT-12345", ean="0123456789012"), item("23456","2"),
-                  item("34567","3"), item("19016-X3","257909722414",title="Lotto da 3 adattatori"),
+                  item("34567","3"), item("19016-X3","257909722414",title="Lotto da 3 adattatori",
+                  tracking="ItemID",lot_size=3,blocked_reason="Lotto da verificare",
+                  detail={"lot":3,"parts":["TL-WN823N"],"codes":[]}),
                   item("uuid","257688362295", title="Fire TV Stick HD"), item("50872","6")]
         m, skip = pt.plan(self.rows, active, [], [])
         self.assertEqual(skip, {})

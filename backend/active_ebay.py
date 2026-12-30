@@ -6,7 +6,7 @@ by the actual listing ID, never by title or by an assumed common SKU.
 import asyncio
 import logging
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlencode, urlsplit
 from xml.etree import ElementTree as ET
@@ -22,6 +22,14 @@ VARIATION = "Varianti da verificare individualmente"
 AMBIGUOUS = "Identificativi eBay non univoci"
 UNCERTAIN = "Aggiornamento non confermato da eBay"
 ZERO_BLOCKED = "Opzione Esaurito non verificata o disattivata"
+# Only these exact pairs may share a seller SKU. The first ID owns all stock.
+PAIRS = {
+    "48522": ("257868411763", "257884173632"),
+    "49451": ("257875248532", "257884173639"),
+    "49855": ("257868411759", "257868323313"),
+    "50076": ("257868411778", "257868323310"),
+}
+_PAIR_SKU = {item_id: sku for sku, pair in PAIRS.items() for item_id in pair}
 # GetSellerList and ReviseInventoryStatus retire 2027-06-30. These two
 # operations are isolated from the Inventory API implementation below.
 TRADE_VERSION = "1489"
@@ -181,6 +189,7 @@ def _read_item(item):
     if available is None and None not in (total, sold) and total >= sold:
         available = total - sold
     start = item.findtext("ListingDetails/StartTime")
+    lot_size = _number(item.findtext("LotSize", "1")) or 0
     reason = ""
     if item.find("Variations") is not None:
         reason = VARIATION
@@ -188,12 +197,12 @@ def _read_item(item):
         reason = "Quantità eBay non verificabile"
     elif start and datetime.fromisoformat(start.replace("Z", "+00:00")) > datetime.now(timezone.utc):
         reason = "Inserzione programmata"
-    elif item.findtext("LotSize", "1") != "1":
+    elif lot_size != 1:
         reason = "Lotto da verificare"
     return dict(item_id=item_id, sku=item.findtext("SKU", ""), title=item.findtext("Title", ""),
                 ean=_ean([item.findtext("ProductListingDetails/EAN")]), quantity=available or 0,
                 offer_id="", tracking=item.findtext("InventoryTrackingMethod", "ItemID"),
-                blocked_reason=reason)
+                blocked_reason=reason, lot_size=lot_size)
 
 
 async def _classics(client, token):
@@ -317,6 +326,12 @@ def _unsafe(row):
     return ""
 
 
+def _pair_member(row, sku):
+    return (row.get("sku") == sku and _PAIR_SKU.get(row.get("item_id")) == sku
+            and row.get("tracking") == "ItemID" and not row.get("offer_id")
+            and row.get("lot_size", 1) == 1 and not _unsafe(row))
+
+
 async def discover(db, eligible=None) -> list[dict]:
     token = await ebay._access_token(db)
     async with httpx.AsyncClient(timeout=25) as client:
@@ -349,11 +364,17 @@ async def discover(db, eligible=None) -> list[dict]:
                     row["ean"] = previous["ean"] or row["ean"]
                     row["quantity"] = previous["quantity"]
             classics[item_id] = row
-        skus = Counter(r["sku"] for r in classics.values() if r["sku"])
+        groups = defaultdict(list)
         for row in classics.values():
-            if row["sku"] in unresolved or skus[row["sku"]] > 1:
-                row["blocked_reason"] = AMBIGUOUS
             row["blocked_reason"] = _unsafe(row)
+            if row["sku"]:
+                groups[row["sku"]].append(row)
+        for sku, group in groups.items():
+            if (sku in unresolved or (len(group) > 1 and not (
+                    sku in PAIRS and len(group) == 2 and
+                    all(_pair_member(row, sku) for row in group)))):
+                for row in group:
+                    row["blocked_reason"] = row["blocked_reason"] or AMBIGUOUS
         return list(classics.values()) + issues
 
 
@@ -367,7 +388,10 @@ async def _revise(client, token, rows):
             ET.SubElement(status, "ItemID").text = row["item_id"]
         ET.SubElement(status, "Quantity").text = str(row["target"])
     reply = await _trade(client, token, req)
-    ok = {node.findtext("ItemID") for node in reply.findall("InventoryStatus")}
+    # Do not release paired stock on a conflicting secondary acknowledgement.
+    secondary = {r["item_id"] for r in rows if r.get("pair_primary") and r["item_id"] != r["pair_primary"]}
+    ok = {node.findtext("ItemID") for node in reply.findall("InventoryStatus")
+          if node.findtext("ItemID") not in secondary or _number(node.findtext("Quantity", "0")) == 0}
     return {r["item_id"]: UNCERTAIN for r in rows if r["item_id"] not in ok}
 
 
@@ -393,28 +417,59 @@ async def _bulk(db, client, token, rows):
     return errors
 
 
+def _valid_pair_change(sku, group, id_counts):
+    """Validate both members together even when only one needs a write."""
+    primary, secondary = PAIRS[sku]
+    for row in group:
+        if (not _pair_member(row, sku) or id_counts[row["item_id"]] != 1
+                or row.get("pair_primary") != primary or row.get("supplier_sku", sku) != sku
+                or type(row.get("target")) is not int or row["target"] < 0
+                or type(row.get("quantity")) is not int or row["quantity"] < 0):
+            return False
+        if row["item_id"] == secondary and row["target"] != 0:
+            return False
+        if (row["item_id"] == primary and len(group) == 1 and row["target"] > row["quantity"]
+                and row.get("pair_secondary_zero") is not True):
+            return False
+    return True
+
+
 async def update_quantities(db, changes: list[dict]) -> dict[str, str]:
     """Only writes absolute quantities for eligible rows from discover()."""
-    errors, traditional, inventory = {}, [], []
+    errors, secondaries, traditional, inventory = {}, [], [], []
     ids = Counter(r["item_id"] for r in changes)
     offers = Counter(r["offer_id"] for r in changes if r.get("offer_id"))
-    skus = Counter(r["sku"] for r in changes if r.get("sku"))
+    groups = defaultdict(list)
+    for row in changes:
+        if row.get("sku"):
+            groups[row["sku"]].append(row)
+    for sku, group in groups.items():
+        if sku in PAIRS:
+            allowed = _valid_pair_change(sku, group, ids)
+        else:
+            allowed = len(group) == 1
+        if not allowed:
+            errors.update({r["item_id"]: AMBIGUOUS for r in group})
     for row in changes:
         key = row["item_id"]
         issue = _unsafe(row)
-        if ids[key] > 1 or offers[row.get("offer_id")] > 1 or skus[row.get("sku")] > 1:
+        if (ids[key] > 1 or offers[row.get("offer_id")] > 1 or key in errors
+                or ((key in _PAIR_SKU or row.get("pair_primary")) and row.get("sku") not in PAIRS)):
             issue = AMBIGUOUS
         if type(row.get("target")) is not int or row["target"] < 0:
             issue = "Quantità richiesta non valida"
         if issue:
             errors[key] = issue
         elif row["target"] != row["quantity"]:
-            (inventory if row.get("offer_id") else traditional).append(row)
-    if not traditional and not inventory:
+            if row.get("pair_primary") and key != row["pair_primary"]:
+                secondaries.append(row)
+            else:
+                (inventory if row.get("offer_id") else traditional).append(row)
+    if not secondaries and not traditional and not inventory:
         return errors
     token = await ebay._access_token(db)
     async with httpx.AsyncClient(timeout=25) as client:
-        if any(r["target"] == 0 for r in traditional + inventory):
+        if secondaries or any(r["target"] == 0 for r in traditional + inventory):
             try:
                 req = _xml("GetUserPreferences", ShowOutOfStockControlPreference="true")
                 prefs = await _trade(client, token, req)
@@ -422,13 +477,20 @@ async def update_quantities(db, changes: list[dict]) -> dict[str, str]:
             except (ebay.EbayError, httpx.HTTPError, ET.ParseError):
                 enabled = False
             if not enabled:
-                errors.update({r["item_id"]: ZERO_BLOCKED for r in traditional + inventory if r["target"] == 0})
-        for group, size in ((traditional, 4), (inventory, 25)):
+                errors.update({r["item_id"]: ZERO_BLOCKED for r in secondaries + traditional + inventory
+                               if r["target"] == 0})
+        # Never put both IDs of one pair in the same request. Await each zero first.
+        for group, size in ((secondaries, 4), (traditional, 4), (inventory, 25)):
+            if group is traditional:
+                for row in traditional:
+                    if (row.get("pair_primary") and row["target"] > row["quantity"]
+                            and PAIRS[row["sku"]][1] in errors):
+                        errors[row["item_id"]] = "Azzeramento della seconda inserzione non confermato"
             rows = [r for r in group if r["item_id"] not in errors]
             for i in range(0, len(rows), size):
                 batch = rows[i:i + size]
                 try:
-                    if group is traditional:
+                    if group is not inventory:
                         errors.update(await _revise(client, token, batch))
                     else:
                         errors.update(await _bulk(db, client, token, batch))

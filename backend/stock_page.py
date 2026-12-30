@@ -80,6 +80,11 @@ li strong{white-space:nowrap;font-variant-numeric:tabular-nums}
       <div><dt>Ultimo avvio programmato</dt><dd id="scheduled"></dd></div>
     </dl>
     <p id="history"></p>
+    <details id="mapping" hidden>
+      <summary>Abbinamenti e quantità sospese</summary>
+      <p id="coverage"></p>
+      <ul id="guardList"></ul>
+    </details>
     <div class="actions"><button id="preview" class="primary" hidden>Simula quantità</button><p id="interval"></p></div>
   </section>
   <section id="result" hidden>
@@ -125,6 +130,9 @@ li strong{white-space:nowrap;font-variant-numeric:tabular-nums}
     el("result").hidden = el("confirm").hidden = true;
     el("rows").replaceChildren();
     text("count", "");
+    el("mapping").hidden = true;
+    el("guardList").replaceChildren();
+    text("coverage", "");
   }
 
   function signOut() {
@@ -181,6 +189,22 @@ li strong{white-space:nowrap;font-variant-numeric:tabular-nums}
     text("scheduled", date(status.last_scheduled));
     text("interval", status.interval_minutes ? "Intervallo previsto di " + status.interval_minutes + " minuti" : "");
     text("history", status.summary && status.last_status !== "running" ? totals(status.summary) : "");
+    if (Number.isInteger(status.summary?.unmatched_codes)) {
+      const audit = status.summary;
+      el("mapping").hidden = false;
+      text("coverage", (audit.matched - audit.other_matches) + " abbinate per SKU · " +
+        audit.other_matches + " con altri riferimenti · " + audit.unmatched_codes + " codici da verificare");
+      const lines = [
+        ...(audit.pending || []).map(id => [id, "Associazione non confermata"]),
+        ...(audit.holds || []).map(item => [item.id, "Riassortimento sospeso · " + item.reason]),
+        ...(audit.standby || []).map(id => [id, "Copia della stessa offerta · quantità riservata alla principale"])
+      ];
+      for (const [id, reason] of lines) {
+        const li = document.createElement("li");
+        li.textContent = id + " · " + reason;
+        el("guardList").append(li);
+      }
+    }
     el("preview").hidden = !linked || status.last_status === "running";
     notice();
   }
