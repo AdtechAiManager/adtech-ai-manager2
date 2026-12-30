@@ -17,6 +17,7 @@ from pymongo import UpdateOne
 from pymongo.errors import DuplicateKeyError
 
 import active_ebay
+import stock_review
 import ebay
 
 HOST = "csv.powertechstore.com"
@@ -232,7 +233,7 @@ async def check_missing_gtins(db, rows, active):
         await active_ebay.enrich_gtins(db, candidates)
 
 
-async def snapshot(db):
+async def snapshot(db, *, audit=False):
     connection = await ebay.status(db)
     if not connection["configured"] or not connection["connected"]:
         raise StopSync("Collega l’account venditore eBay in produzione.")
@@ -267,8 +268,13 @@ async def snapshot(db):
     await check_missing_gtins(db, rows, active)
     issues = [i["blocked_reason"] for i in active if i.get("discovery_error")]
     matched, skipped = plan(rows, active, products, linked)
+    missing, other = stock_review.reconciliation(active, rows, matched, LABEL)
+    print(f"pt-reconcile missing={len(missing)} outside={len(other)}", flush=True)
+    if audit:
+        print("pt-reconcile alternate_ids", [k for k in other if k.isdigit()], flush=True)
+        await stock_review.inspect_exceptions(db, missing, rows)
     changes = [r for r in matched if r["target"] != r["quantity"]]
-    result = {**empty(), "rows": len(rows), "invalid_rows": bad, "source_id": source["id"],
+    result = {**empty(), "unmatched_codes": len(missing), "other_matches": len(other), "rows": len(rows), "invalid_rows": bad, "source_id": source["id"],
               "matched": len(matched), "changed": len(changes), "skipped": sum(skipped.values()),
               "reasons": skipped, "errors": len(issues), "message": " ".join(issues),
               "changes": [{k: r[k] for k in ("item_id", "sku", "quantity", "target", "title")}
@@ -314,10 +320,10 @@ async def apply_snapshot(db, result, connection, products, rows, matched, change
         await db.listings.bulk_write(stamps, ordered=False)
 
 
-async def execute(db, apply):
+async def execute(db, apply, *, audit=False):
     try:
         async with asyncio.timeout(230):
-            result, *inputs = await snapshot(db)
+            result, *inputs = await snapshot(db, audit=audit and not apply)
             if apply:
                 await apply_snapshot(db, result, *inputs)
             return result
@@ -353,9 +359,10 @@ async def preflight_after_failure(db):
     try:
         async with asyncio.timeout(60):
             claimed = await db.app_config.update_one(
-                {"_id": JOB, "last_status": {"$in": ["error", "warning"]},
+                {"_id": JOB, "$or": [{"last_status": {"$in": ["error", "warning"]}},
+                                      {"review_version": {"$ne": 1}, "last_status": "success"}],
                  "preflight_sha": {"$ne": release}, "lease": {"$lte": time()}},
-                {"$set": {"preflight_sha": release}})
+                {"$set": {"preflight_sha": release, "review_version": 1}})
             if not claimed.modified_count:
                 return
             print("powertech-check preflight", flush=True)
@@ -367,7 +374,7 @@ async def preflight_after_failure(db):
                     print("powertech-check zero_enabled", pref.findtext("OutOfStockControlPreference") == "true", flush=True)
                 except Exception as exc:
                     print("powertech-check preferences", type(exc).__name__, flush=True)
-            result = await execute(db, False)
+            result = await execute(db, False, audit=True)
             print("powertech-check", {k: result[k] for k in ("matched", "changed", "skipped",
                   "rows", "errors", "reasons", "message") if k in result}, flush=True)
     except Exception as exc:
